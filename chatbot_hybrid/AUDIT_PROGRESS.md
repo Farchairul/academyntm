@@ -1,0 +1,204 @@
+# Audit Progress — Chatbot Academy Next Top Model
+
+> **Dokumen ini WAJIB self-contained.** Ditulis dengan asumsi pembaca adalah sesi
+> Claude Code baru tanpa akses ke histori chat sesi-sesi sebelumnya — hanya
+> punya akses ke file ini, `git log`, dan kode di repo. Semua klaim di sini
+> sudah diverifikasi lewat eksekusi nyata (regression suite dan/atau `/chat`
+> langsung), bukan cuma pembacaan kode.
+
+---
+
+## 1. Konteks Project
+
+**Academy Next Top Model** — website akademi modeling. Dua komponen utama:
+- **Backend Laravel/PHP** (root repo: `app/`, `routes/`, dll.) — sistem talent, portofolio, admin, dll. Di luar scope dokumen ini.
+- **Chatbot Python/Flask** (`chatbot_hybrid/`) — chatbot hybrid yang menjawab pertanyaan seputar akademi (jadwal, syarat daftar, program, dll.) dan data model/talent (lewat DB MySQL langsung atau Laravel API sebagai fallback).
+
+**Arsitektur chatbot** (`chatbot_hybrid/app.py`, endpoint utama `/chat`), urutan lapisan deteksi (ringkas):
+1. Multi-intent primary check (`is_multi_intent_query`/`handle_multi_intent`)
+2. Exact QA (`EXACT_QA` dict, dibangun dari `KNOWLEDGE_QUERY_ALIASES`)
+3. Academy Knowledge (`retrieve_academy_topic_reply()` — pakai `modules/knowledge_retriever.py` untuk ranking field per-intent, config-driven dari `data/academy_enhanced.json`)
+4. RapidFuzz fuzzy matching (typo tolerance untuk Exact QA)
+5. Sensitive keyword detection
+6. Layer 4 — Dynamic Query: `is_model_count/list/recommendation/status_query()` → DB/Laravel API real-time
+7. Naive Bayes classifier (`nb_model`/`tfidf_vectorizer`, 10 kelas terlatih) + NLU Engine (`modules/nlu_engine.py` — Context Memory, Clarification, Dynamic Response Generator)
+8. Static intents dictionary
+9. FAQ matching
+10. AI Fallback terakhir — OpenAI (`smart_llm_fallback()`)
+
+**Kenapa audit ini dimulai:** user menilai chatbot "bodoh" — jawaban generik meski pertanyaan spesifik, filter (kategori/kota/usia/status) sering diabaikan, banyak query nyasar ke intent yang salah, dan beberapa fallback gagal secara senyap tanpa log.
+
+---
+
+## 2. Guardrail yang BERLAKU SEPANJANG SESI
+
+**Jangan pernah dilanggar tanpa izin eksplisit dari user untuk kasus spesifik yang sedang dikerjakan:**
+
+- **`modules/response_orchestrator.py`** — logic-nya (urutan prioritas, algoritma penggabungan section, deduplikasi, closing style) dilindungi sejak awal. **Sejak Tahap 4**, user memberi izin mengubah NAMA/STRING intent di file ini (menambah entry ke `INTENT_PRIORITY`/`SECTION_LABELS`, dsb.) — tapi logic inti tetap tidak boleh diubah tanpa izin baru.
+- **TF-IDF / Naive Bayes** (`nb_model`, `tfidf_vectorizer`, apa pun di `nlp_pipeline/`) — tidak boleh diubah.
+- **Preprocessing** — tidak boleh diubah.
+- **Context Memory** (`ConversationMemory` class, `modules/nlu_engine.py`) — dilindungi. **Pengecualian tunggal**: `resolve_reference()`'s penanganan kata "itu" (lihat §3, fix reference-resolution) — disetujui eksplisit per-kasus, TIDAK berarti seluruh `ConversationMemory`/`current_topic` tracking terbuka untuk diubah bebas.
+- **Clarification Engine** (`build_clarification`/`build_clarification_question`, `modules/nlu_engine.py`) — tidak boleh diubah.
+- **`data/academy_enhanced.json` / `data/faq.json`** — tidak boleh diubah tanpa izin eksplisit PER KASUS (bukan blanket permission). Setiap kali mau ubah isi, tunjukkan diff dulu, tunggu approval.
+- **Jangan membuat modul Python baru** tanpa izin eksplisit.
+
+**Pola kerja WAJIB untuk setiap perubahan:**
+1. Audit dulu (root cause + rencana perbaikan) → tampilkan ke user, JANGAN ubah kode dulu.
+2. Tunggu approval eksplisit.
+3. Terapkan.
+4. Verifikasi: regression suite (`regression_suite.py --ignore-wrapper --compare-against ...`) **DAN** live `/chat` untuk kasus spesifik yang diperbaiki.
+5. Commit **terpisah per perubahan** — JANGAN gabung banyak perubahan jadi satu commit besar (supaya bisa di-rollback parsial kalau perlu).
+
+**Kalau menemukan "fix kelihatan benar tapi ada jalur lain yang belum terbukti"** (pernah terjadi di Batch 2 — lihat §3) → **STOP untuk kasus itu, laporkan detail ke user, jangan diam-diam diselesaikan sendiri**. Boleh tetap lanjut ke pekerjaan LAIN yang tidak terkait.
+
+---
+
+## 3. Riwayat lengkap batch/tahap yang SUDAH SELESAI
+
+### Tahap 1 (sesi sebelumnya, sebelum histori yang terekam di sesi ini)
+Sesi awal yang melakukan dedup/dead-code awal dan menetapkan guardrail di atas. **Tidak ada commit git spesifik untuk Tahap 1** — `chatbot_hybrid/` seluruhnya masih *untracked* sampai Batch 1 (commit `f9d5235`) pertama kali menambahkannya ke git. Detail teknis Tahap 1 tidak terekam di sesi ini; yang terwariskan adalah guardrail-nya (§2) dan pola kerja audit→approval→eksekusi.
+
+### Tahap 2 — Audit Retrieval Layer (read-only)
+Audit menyeluruh 94 query (50 natural language + 44 nama model asli dari DB) lewat `/chat` sungguhan. Menemukan **10 bug** (BUG-1 s/d BUG-10) di fungsi-fungsi: `extract_model_filters()`, `apply_model_filters()`, `is_model_count/list/status/recommendation_query()`, `_score_field()`/`select_knowledge_answer()` (`modules/knowledge_retriever.py`), dan konfirmasi dead code `detect_multi_intent()`/`process_multi_intent()`. Tidak ada kode diubah di tahap ini — murni laporan. 94 query ini menjadi basis `regression_suite.py`.
+
+### Batch 1 — commit `f9d5235`
+- **BUG-1**: `is_model_list_query()` mencuri query bernama-orang+status-adjective (mis. "apakah model Sabrina masih aktif") jadi list dump, bukan status lookup.
+- **BUG-2**: kata kategori (anak/remaja) dalam nama collision (mis. "status model anak") dicuri ke list walau prefix "status model" eksplisit.
+- **BUG-4**: `is_model_recommendation_query()` tidak menangkap infleksi "-kan" ("rekomendasikan"), query jatuh ke status-regex-fallback yang salah menganggap seluruh kalimat sebagai nama.
+- Fix: exclusion `bernama|nama|status model|cek model` diterapkan konsisten + token-guard nama vs `_MODEL_NON_NAME_TOKENS` di `is_model_list_query()`; regex toleransi infleksi di `is_model_recommendation_query()`.
+- Hasil verifikasi: 44 nama model asli diuji ulang (0 fail), regression suite 94 query dijalankan (baseline awal, sebelum ada file baseline JSON persisten).
+
+### Batch 2 — commit `ae931d0`
+- **BUG-3**: kondisi truthy di `is_model_list_query()` tidak menyertakan `unavailable_only`/`age_min`, jadi query filter usia/unavailable jatuh ke NB/clarification.
+- **BUG-10**: `normalize_text()` menghapus tanda hubung SEBELUM regex usia jalan, jadi "usia 10-15" kehilangan batas atas (`age_max` ikut jadi 10).
+- **Catatan penting (contoh "STOP, laporkan" yang berhasil)**: fix pertama (preservasi hyphen via parameter `message` bukan `msg`) TERBUKTI TIDAK CUKUP saat diuji lewat `/chat` sungguhan — `chat()`'s ternary memilih `processed_message` yang sudah rusak duluan di level atas `chat()`. Fix final dipindah SEPENUHNYA ke dalam `extract_model_filters()` — tambahkan fallback regex kedua yang mengenali "dua angka berurutan setelah usia/umur" (hasil degradasi dari hyphen yang sudah dihapus), sehingga robust terlepas dari siapa pemanggilnya.
+- Hasil verifikasi: "model usia 10-15" sekarang benar 13 model (bukan 1), regression 0 regresi.
+
+### Batch 3 — commit `7356067`
+- **BUG-5**: `_score_field()`'s soft-match fallback (di `modules/knowledge_retriever.py`) meloloskan field spesifik yang TIDAK match keyword literal apa pun, sehingga "jadwal kelas" (harusnya jawaban jadwal) malah dapat jawaban lokasi.
+- **Temuan tambahan penting**: blast radius jauh lebih luas dari 1 field — scan seluruh `knowledge_fields` config menemukan pola rentan yang sama di 8 intent (20 field total): `schedule_info`, `registration_requirements`, `registration_steps`, `contact_admin`, `programs_info`, `about_academy`, `photo_upload`, `homepage_info`. `become_model_info` sendirian sudah "aman" karena semua field-nya sejak awal `strict_keywords: true`.
+- Fix: tambahkan `"strict_keywords": true` ke 20 field tersebut (config-only, TIDAK mengubah `_score_field()`'s logic/isi konten apa pun). Diverifikasi: diff hanya berisi baris `strict_keywords` (dibuktikan lewat diff manual, karena file belum pernah di-git-track sebelumnya sehingga `git diff` tidak berguna untuk ini).
+- Hasil verifikasi: 2 kasus negative (BUG-5 asli) fixed, 30 kasus positive paraphrase alami diuji — 27/30 OK, 3 gagal tapi SEMUA pre-existing (bukan regresi baru — lihat §5).
+
+### Batch 4 — commit `396cfe9`, `a599ee6`, `22c982c`
+- **BUG-6** (`396cfe9`): `is_model_count_query()`'s trigger "berapa" terlalu luas, menangkap "usia berapa saja model yang terdaftar" (nanya rentang usia) sebagai count query. Fix: "berapa" dipersempit jadi harus berdekatan dengan "model" (regex `\bberapa\s+(banyak\s+)?model\b`); "jumlah"/"total" tetap longgar (jarang ambigu).
+- **BUG-9** (`a599ee6`): `chat()`'s wrapper hardcode `confidence: 0.95` untuk SEMUA hasil model_count/list/status/recommendation, termasuk kasus "tidak ditemukan"/"DB tidak terjangkau". Fix: setiap handler (`handle_model_count/list/status/recommendation`) sekarang mengembalikan `confidence` sendiri (0.95 sukses, 0.6 valid-tapi-kosong, 0.3 DB tidak terjangkau); `chat()` pakai `result.get("confidence", 0.95)`.
+- **Dead code cleanup** (`22c982c`): `detect_multi_intent()`/`process_multi_intent()` (110 baris) dihapus — dikonfirmasi 0% reachable (0 caller di seluruh codebase, 0 eksekusi lewat trace runtime dengan monkey-patch instrumentation terhadap 8 query yang sengaja dirancang memicunya).
+- **BUG-7 — TIDAK diperbaiki, kembali ke backlog**: percobaan fix (tambah "remaja"/"anak"/"kids"/"teens" ke `DOMAIN_VOCAB` typo-corrector) TERBUKTI TIDAK BEKERJA saat diuji — `QRatio("romaja","remaja") = 83.33`, di bawah `TYPO_CORRECTION_THRESHOLD = 88`. Root cause 2 lapis (kosakata hilang + threshold ambang terlalu ketat), belum diperbaiki, lihat §5.
+- **BUG-8 — sengaja ditunda**: rekomendasi berdasar tema (mis. "hijab") tidak difilter sama sekali, butuh keputusan bisnis dulu.
+
+### Tahap 4 — Sinkronisasi Nama Intent — commit `8ba010c`, `f34b1ba`, `ea64e42`
+Audit lintas 4 sumber: `data/label_mapping.json`, `modules/response_orchestrator.py`, `app.py`, `modules/nlu_engine.py`.
+- **Temuan kunci**: `label_mapping.json` (26 label) **BUKAN** sumber kebenaran nyata — model ML yang sedang berjalan (`nb_model.classes_`) hanya punya **10 kelas asli**: `become_model_info, gratitude, greeting, homepage_info, location_info, model_info, program_info, registration_info, sensitive_intent, technical_support`. `label_mapping.json` cuma dipakai endpoint informasional `GET /intents`, tidak memengaruhi routing/jawaban.
+- **`8ba010c`**: tambah `"registration_info"` ke `INTENT_PRIORITY`/`SECTION_LABELS` (`response_orchestrator.py`) — sebelumnya intent ini (kelas NB asli) tidak punya label section, akan fallback ke title-case bahasa Inggris kalau pernah muncul di jawaban multi-intent.
+- **`f34b1ba`**: tambah alias `"program_info": "programs_info"` ke `DEFAULT_ALIAS_MAP` (`modules/knowledge_retriever.py`) — sebelumnya NB yang memprediksi `program_info` (singular, kelas asli) TIDAK PERNAH ter-canonicalize ke `programs_info` (plural, yang punya `knowledge_fields` config lengkap), sehingga selalu dapat jawaban generik satu variant, tidak pernah mendapat manfaat fix BUG-5. Diverifikasi before/after: query spesifik ("catwalk basic itu apa") yang di-route lewat `intent=program_info` sekarang dapat jawaban field-spesifik, bukan generik.
+- **`ea64e42`**: komentar (comment-only) di atas entry `otp_help`/`login_help` di `INTENT_PRIORITY` mendokumentasikan bahwa keduanya tidak terjangkau (`is_technical_support_query()` di app.py hanya pernah menghasilkan intent generik `technical_support`, tidak pernah `otp_help`/`login_help`) — sengaja TIDAK dihapus, mungkin placeholder untuk fitur granular masa depan.
+- Backlog dari tahap ini: `about_academy` juga hilang dari `ordered_checks` (kemudian diperbaiki di Grup D, lihat di bawah), `technical`/`join_registration_info` stale di `label_mapping.json` (won't-fix, dampak nol).
+
+### Tahap 5 — Logging OpenAI Fallback — commit `20619d4`
+Audit `smart_llm_fallback()` (app.py, dipanggil dari `chat()` sebagai lapisan fallback PALING TERAKHIR).
+- **Temuan**: 2 jalur kegagalan senyap — (a) `openai_client` None (key kosong/invalid) → 100% tanpa log sama sekali; (b) API call gagal (auth/timeout/dll.) → ADA `print()` tapi bare/tidak terstruktur, DAN pesan error dari OpenAI SDK terbukti membawa **fragmen API key** (mis. `sk-test-***...0000`) yang ikut ke-print apa adanya — risiko kebocoran key ke log.
+- **Temuan tambahan**: `.env` punya `GEMINI_API_KEY` tapi **TIDAK ADA satu baris kode pun** yang memakainya — dead config, tidak ada fallback OpenAI→Gemini yang nyata. Juga ditemukan 3 blok inisialisasi `openai_client` yang saling menimpa (blok terakhir, app.py:842-847, menghapus validasi `.startswith("sk-")` dari blok kedua) — diberi komentar (comment-only), tidak diperbaiki.
+- Fix (`20619d4`): `logging.info/warning/error` terstruktur untuk attempt/sukses/gagal, klasifikasi jenis error via `isinstance` terhadap exception class resmi `openai` SDK (auth/rate_limit/timeout/network/other), fungsi `_redact_secrets()` (regex `sk-[...]` → `[REDACTED]`) diterapkan ke SEMUA pesan error sebelum di-log. **Return value ke user tidak berubah sama sekali** (dibuktikan before/after).
+- Fix tambahan wajib: `import openai` (module, bukan cuma `from openai import OpenAI`) ditambahkan karena ternyata belum pernah di-import padahal dibutuhkan untuk `isinstance` check.
+
+### Audit "Informasi Academy" (11 query dari spec asli project, ditemukan manual oleh user)
+
+**Grup A — about_academy field-specific:**
+- **#1** ("Apa itu Academy Next Top Model?") — commit `99f1844`. Root cause: bug SISTEMIK di `ConversationMemory.resolve_reference()` (`modules/nlu_engine.py`) — kata "itu" SELALU disubstitusi ke `{active_topic}` tanpa cek gramatikal (termasuk dalam idiom "apa itu X" yang non-anaforik), dan `current_topic` default paksa ke `"pendaftaran"` kalau sesi baru. Terbukti 100% (7/7 variasi uji rusak) di sesi baru. Fix di-scope KHUSUS ke pronoun "itu" (skip substitusi kalau match `\bapa itu\b`, ATAU kalau `current_topic` masih `None`) — 6 entry `REFERENCE_MAP` lain tidak disentuh (lihat §5 untuk 5 entry yang berbagi bug serupa tapi belum diperbaiki).
+- **#2/#4** ("bergerak di bidang apa"/"berdiri sejak kapan") — commit `a097e3a`. Root cause: field `since`/`field` di `knowledge_fields.about_academy` sudah benar ROUTING-nya (menang sesuai query), tapi tidak punya `source`+`template` sendiri (pola yang sudah benar di `schedule_info.day`/`.time`) — malah reuse pool 3-variant umum, jadi jawaban selalu campur dengan info tahun. Fix: tambah `academy_info.founded_year: 2015` (data baru) + `source`/`template` di kedua field; `academy_info.industry` (sudah ada) dipakai langsung untuk field "field". `response_key`/`variant_filter_keywords` lama SENGAJA dipertahankan sebagai fallback (bukan dihapus, beda dari pola asli schedule_info tapi lebih aman).
+- **#5** ("apa tujuan") — commit `b494939`. Root cause: field "tujuan"/"purpose" TIDAK PERNAH ADA sama sekali. Fix: field baru `id="purpose"` (`strict_keywords: true` sejak awal), data baru `academy_info.purpose`, isolasi penuh dari pool `responses.about_academy` (tidak numpang di variant shared, supaya tidak berisiko mengubah field "full" yang sudah benar).
+
+**Grup B — registration_steps field-specific:** commit `38128fa`. Root cause: BUKAN soal `_score_field`/strict_keywords — 2 baris di `KNOWLEDGE_QUERY_ALIASES` (app.py) salah target (`registration_requirements` seharusnya `registration_steps`) untuk query "apakah pendaftaran bisa online" dan "setelah daftar langkah selanjutnya apa". Ini jalur Exact QA yang SAMA SEKALI bypass sistem `knowledge_fields`. Fix 2 baris + audit MENYELURUH ~96 entry `KNOWLEDGE_QUERY_ALIASES` lain (tidak ditemukan mismatch lain).
+
+**Grup C — become_model_info ya/tidak:** commit `16aba17`. Hipotesis awal (strict_keywords menyebabkan gagal) **TIDAK TERBUKTI** — ketiga query uji (#8/#9/#10) semuanya hard-match keyword "jadi model"/"menjadi model" dengan benar. Root cause sebenarnya: `responses.become_model_info` cuma punya 1 variant (5-langkah panjang), tidak ada variant singkat untuk pertanyaan ya/tidak. Fix: tambah 1 variant baru + field `can_help_confirmation` (keyword frasa "apakah/bisakah bisa/dapat membantu/bantu", `strict_keywords: true`) dengan `variant_filter_keywords` untuk isolasi pool — field `full` JUGA diberi `variant_filter_keywords` supaya 2 pool terpisah total (tidak bergantung skor fuzzy).
+
+**Fix regex `is_model_status_query()` (bug sampingan):** commit `d80ec9d`. Ditemukan saat investigasi Grup D — brand name **"Academy Next Top Model" diakhiri kata "Model"**, jadi regex fallback `\bmodel\s+([a-z0-9]+)` di `is_model_status_query()` salah-tembak SETIAP kalimat yang menyebut nama akademi diikuti predikat apa pun (mis. "Academy Next Top Model **adalah** lembaga pelatihan" dianggap name-lookup untuk model bernama "adalah"). Terbukti sistemik, bukan cuma 2 skenario awal. Fix: negative lookbehind `(?<!top )` — mengecualikan match yang didahului "top " (satu-satunya posisi ini muncul di brand name), name-lookup genuine ("status model Sabrina") tidak terpengaruh.
+
+**Grup D — Multi-intent:** commit `3bc0855`. Root cause: `about_academy` dan `homepage_info` HILANG dari `ordered_checks` (dipakai `detect_all_topic_intents()`) — detector individual masing-masing sudah benar (`is_about_academy_query()`/`is_homepage_info_query()`), tapi tidak pernah dicek saat multi-intent detection, jadi salah satu bagian pertanyaan gabungan hilang senyap. Sebelum fix ini, diinvestigasi dulu: apakah `is_about_academy_query()` dan `is_homepage_info_query()` bisa overlap? **Ya, tapi hanya untuk kalimat majemuk yang memang menyebut kedua topik** (bukan false-positive), dan konten hasilnya TIDAK redundan (dibuktikan preview `orchestrate_multi_intent_response()`). Fix: tambah 2 entry ke `ordered_checks` + 2 cabang ke `_answer_for_intent()`. `response_orchestrator.py` TIDAK perlu diubah (priority/label sudah ada sejak Tahap 4). Diverifikasi juga kombinasi 3-intent baru (belum pernah diuji sebelumnya) — bekerja benar.
+
+### Bagian 1 (sesi ini, sebelum dokumen ini ditulis) — cek stale process
+User melaporkan (via screenshot UI "Mindel") jawaban yang tampak masih salah setelah semua fix di atas. Dicurigai proses Flask lama (tanpa auto-reload) masih menjalankan kode versi lama di memori.
+- **Hasil**: proses `python.exe` di port 5000 (PID 28160) ternyata **sudah** start SETELAH commit terakhir (`3bc0855`). Diuji LANGSUNG lewat HTTP nyata ke proses yang sedang berjalan (bukan test internal) untuk 4 query kunci — **semua sudah benar**.
+- **Kesimpulan: bukan bug baru.** Proses yang sedang jalan sudah fresh. Kalau user masih melihat hasil lama di UI, kemungkinan itu snapshot/cache dari SEBELUM proses terakhir di-restart (~16:58 waktu commit terakhir sesi ini) — bukan masalah kode.
+
+---
+
+## 4. Regression Suite
+
+**File:** `chatbot_hybrid/regression_suite.py` (pertama kali commit `f9d5235`, mode `--ignore-wrapper` ditambahkan di `c44ef74`).
+
+**Baseline yang ADA di repo (persisten, ter-commit):**
+- `chatbot_hybrid/regression_baseline_post_batch1.json` (commit `70b94ab`) — snapshot 94 query, diambil SETELAH Batch 1 (fix BUG-1/2/4) diterapkan. **Ini baseline standar yang dipakai konsisten di SEMUA batch/fix sejak itu** — jangan bikin baseline baru kecuali diminta eksplisit.
+
+**Baseline yang PERNAH dipakai tapi TIDAK persisten (cuma di scratchpad sesi, sudah hilang):**
+- `baseline_pre_batch1.json` — snapshot sebelum Batch 1, dipakai sekali untuk membuktikan before/after Batch 1 sendiri, tidak pernah di-commit ke repo.
+
+**Cara pakai:**
+```bash
+# Jalankan semua 94 query, cetak ke stdout saja:
+python regression_suite.py
+
+# Jalankan + simpan hasil + bandingkan dengan baseline (mode toleran-noise, WAJIB dipakai):
+python regression_suite.py --quiet --output hasil.json --compare-against regression_baseline_post_batch1.json --ignore-wrapper
+```
+`--ignore-wrapper` **WAJIB** dipakai untuk perbandingan — tanpa ini, variasi kalimat pembuka/penutup acak dari `nlu_engine.py` (greeting/transition templates, `random.choice`) akan salah ditandai "BERUBAH" padahal isi jawabannya sama persis (dibuktikan: re-run 2x kode IDENTIK bisa menghasilkan 4 "BERUBAH" palsu di mode strict, 0 di mode `--ignore-wrapper`).
+
+**7 query yang SELALU muncul "BERUBAH" dibanding baseline — INI BUKAN REGRESI, sudah dijelaskan:**
+| Query | Fix yang menyebabkan perubahan |
+|---|---|
+| `jadwal kelas` | BUG-5 (Batch 3) — sekarang benar jawab jadwal, bukan lokasi |
+| `jadwl kelas kpan` (typo) | BUG-5 (Batch 3), jalur Exact-QA — sama |
+| `model unavailable` | BUG-3 (Batch 2) — sekarang benar masuk list (kosong, graceful), bukan clarification |
+| `model tidak tersedia` | BUG-3 (Batch 2) — sama |
+| `model usia 15` | BUG-3+BUG-10 (Batch 2) — sekarang benar list 3 model, bukan NB registration_info |
+| `model usia 10-15` | BUG-3+BUG-10 (Batch 2) — sekarang benar list 13 model dengan rentang benar |
+| `usia berapa saja model yang terdaftar` | BUG-6 (Batch 4) — sekarang fallback jujur "belum tersedia", bukan count menyesatkan |
+
+Kalau suatu saat jumlah "BERUBAH" **lebih dari 7** atau salah satu dari 7 di atas TIDAK muncul, itu baru perlu diinvestigasi sebagai regresi/perubahan tak terduga.
+
+**Query tambahan yang TIDAK ada di 94-suite** (dipakai manual untuk Grup A-D, Tahap 4/5, dan bug sampingan model_status) — lihat detail di §3, tidak ada file terpisah untuk kumpulan query ini, dijalankan ad-hoc via `test_client()` tiap kali diperlukan.
+
+---
+
+## 5. Backlog terbuka (belum dikerjakan)
+
+1. **BUG-7 lapis 2** — typo tolerance "romaja"→"remaja" tetap gagal walau kosakata sudah ditambahkan ke `DOMAIN_VOCAB` (`modules/typo_corrector.py`), karena `QRatio("romaja","remaja") = 83.33` di bawah `TYPO_CORRECTION_THRESHOLD = 88`. Perlu keputusan: turunkan threshold (butuh uji efek-samping menyeluruh, sama ketatnya dengan BUG-5) atau ganti mekanisme jadi daftar pasangan-typo eksplisit.
+2. **BUG-8** — rekomendasi model berdasar tema (mis. "hijab", "tema laut") tidak difilter sama sekali, `handle_model_recommendation()` cuma ubah kalimat pembuka tanpa filter nyata. Butuh keputusan bisnis (apakah fitur tema perlu dibangun, atau cukup jujurkan ke user bahwa tema belum didukung).
+3. **5 entry `REFERENCE_MAP`** (`modules/nlu_engine.py`) yang berbagi bug "default topic ke 'pendaftaran' saat `current_topic=None`" — SAMA seperti "itu" yang sudah diperbaiki, tapi TIDAK diperbaiki karena scope Grup A #1 sengaja dibatasi ke "itu" saja: `di sana`, `disana`, `yang tadi`, `yang tersebut`, `tadi`. Dampak lebih kecil karena kata-kata ini jarang muncul dalam idiom non-anaforik seperti "apa itu X".
+4. **Dead-code entry `"info itu"`** di `REFERENCE_MAP` — tidak pernah bisa match karena entry `"itu"` (urutan lebih dulu di dict) selalu duluan mengonsumsi substring "itu" di dalamnya. Kosmetik, tidak berbahaya (keduanya menuju `{active_topic}` yang sama), tapi sia-sia.
+5. **2 gap keyword pre-existing** ditemukan Batch 3, TIDAK diperbaiki:
+   - `schedule_info.location_only` — keyword `["di mana jadwal","lokasi kelas","tempat kelas"]` tidak menjangkau variasi natural ("jadwal kelas dimana ya").
+   - `contact_admin.whatsapp` — keyword `"admin"` terlalu generik, selalu mengalahkan `address_social` kapan pun kata "admin" muncul.
+6. **3 blok inisialisasi `openai_client`** (app.py:73-77, ~782-791, ~842-847) saling menimpa — blok terakhir menghapus validasi `.startswith("sk-")` dari blok kedua. Sudah diberi komentar (Tahap 5), logic belum diubah — butuh keputusan konsolidasi jadi 1 blok saja.
+7. **`GEMINI_API_KEY` dead config** — ada di `.env`, tidak dipakai kode manapun. Perlu diputuskan: implementasikan fallback OpenAI→Gemini beneran, atau hapus dari `.env` supaya tidak membingungkan.
+8. **`technical`/`join_registration_info` stale di `label_mapping.json`** — **WON'T FIX**, dampak nol (file ini terbukti hanya dibaca 1 endpoint informasional `/intents`, tidak pernah memengaruhi routing).
+9. **Tahap 6 — refactor `chat()` jadi modular** — **BELUM DIKERJAKAN SAMA SEKALI**. `chat()` saat ini adalah satu fungsi raksasa (~1000+ baris) dengan banyak layer sekuensial dan (dikonfirmasi Tahap 2) setidaknya 1 blok kode duplikat/tidak terjangkau (Layer "2.1-2.3" di app.py yang secara struktural tidak pernah dieksekusi karena Layer 4 sudah `return` duluan untuk kondisi identik — belum pernah dihapus). Murni maintainability, DITUNDA karena risiko tinggi (menyentuh struktur inti routing) — perlu sesi terpisah dengan rencana matang.
+10. **Bagian 1 sesi ini**: tidak ditemukan bug baru (stale process, sudah confirmed resolved dengan sendirinya) — tidak ada item baru untuk ditambahkan di sini.
+
+---
+
+## 6. Daftar commit git lengkap
+
+```
+3bc0855 Grup D: add about_academy and homepage_info to ordered_checks + _answer_for_intent (fixes silent drop in multi-intent combinations)
+d80ec9d Fix is_model_status_query() false-positive on 'Academy Next Top Model' as sentence subject (negative lookbehind on 'top ')
+16aba17 Grup C: split become_model_info variant for yes/no confirmation questions vs how-to steps (deterministic via variant_filter_keywords, both pools isolated)
+b494939 Grup A #5: add new 'purpose' field to about_academy knowledge_fields (academy_info.purpose + template, strict_keywords from start)
+a097e3a Grup A #2/#4: add source+template for about_academy since/field (concise answers, matches schedule_info pattern)
+99f1844 Fix systemic reference-resolution bug: 'itu' wrongly substituted in 'apa itu X' idiom and when no real topic exists (scoped to 'itu' only, other REFERENCE_MAP entries unchanged)
+38128fa Fix Grup B: correct KNOWLEDGE_QUERY_ALIASES target for 2 registration queries (registration_requirements -> registration_steps)
+20619d4 Tahap 5: add structured logging for OpenAI fallback (attempt/success/error classification, key redaction, no reply change)
+ea64e42 Tahap 4: document otp_help/login_help unreachable status (comment-only, no logic change)
+f34b1ba Tahap 4: add program_info -> programs_info alias (knowledge_retriever.py DEFAULT_ALIAS_MAP, one line)
+8ba010c Tahap 4: add registration_info to INTENT_PRIORITY/SECTION_LABELS (response_orchestrator.py, name-only)
+22c982c Cleanup: remove detect_multi_intent()/process_multi_intent() dead code (confirmed 0% reachable, Klarifikasi 1)
+a599ee6 Batch 4: fix BUG-9 (hardcoded confidence=0.95 ignored handler's not-found/DB-unreachable state)
+396cfe9 Batch 4: fix BUG-6 (is_model_count_query 'berapa' trigger too broad)
+7356067 Batch 3: BUG-5 fix - add strict_keywords to 20 fields across 8 intents (config-only, no content change)
+ae931d0 Batch 2: fix BUG-3, BUG-10 (age range filter parsing)
+c44ef74 Add --ignore-wrapper mode to regression_suite.py (filter random greeting/transition noise)
+70b94ab Add regression baseline snapshot post-Batch-1
+f9d5235 Batch 1: fix BUG-1, BUG-2, BUG-4 (model detector routing)
+7242894 Initial commit
+```
