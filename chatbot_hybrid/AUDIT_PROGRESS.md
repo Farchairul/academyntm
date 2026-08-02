@@ -122,40 +122,78 @@ User melaporkan (via screenshot UI "Mindel") jawaban yang tampak masih salah set
 - **Hasil**: proses `python.exe` di port 5000 (PID 28160) ternyata **sudah** start SETELAH commit terakhir (`3bc0855`). Diuji LANGSUNG lewat HTTP nyata ke proses yang sedang berjalan (bukan test internal) untuk 4 query kunci — **semua sudah benar**.
 - **Kesimpulan: bukan bug baru.** Proses yang sedang jalan sudah fresh. Kalau user masih melihat hasil lama di UI, kemungkinan itu snapshot/cache dari SEBELUM proses terakhir di-restart (~16:58 waktu commit terakhir sesi ini) — bukan masalah kode.
 
+### Bagian 2 (sesi ini) — hipotesis "layer cache terpisah dari Flask" → root cause sebenarnya: variant starvation di `select_best_variant()`
+User melaporkan lagi (via UI "Mindel" sungguhan, bukan curl) 4 query yang tampak menampilkan jawaban lama/generik meski sudah diverifikasi benar di Bagian 1. Hipotesis awal: ada layer cache TERPISAH dari Flask (Laravel `Cache::`, tabel DB, `localStorage`/`sessionStorage`, atau Service Worker) yang menyajikan jawaban basi.
+
+**Audit cache — semua NEGATIF, tidak ditemukan cache apa pun:**
+- `ChatbotController::chat()` (Laravel) — tidak ada `Cache::`/lookup DB untuk pasangan pertanyaan→jawaban; setiap request SELALU `Http::post()` fresh ke Flask. Satu-satunya fallback yang bypass Flask (`offlineFaqReply()`, baca `data/faq.json`) menghasilkan `source: laravel_offline`/`laravel_faq`, BUKAN `static_dictionary` — jadi kemunculan `source: static_dictionary` di UI justru bukti response genuinely dari Flask.
+- `chat_logs` (SQLite) — write-only untuk analytics admin, tidak pernah dibaca balik untuk menjawab chat live.
+- `resources/views/chatbot/widget_fixed.blade.php` (JS aktif, di-`@include` dari `welcome.blade.php`) — tidak ada `localStorage`/`sessionStorage`/variabel JS penyimpan riwayat Q&A; `fetch()` POST selalu fresh tiap submit.
+- Service Worker — tidak terdaftar sama sekali di seluruh project (`grep serviceWorker` nihil).
+- Ditemukan environment gotcha (dicatat, tidak berkontribusi ke bug ini): Apache/XAMPP port 80 TIDAK melayani project ini (`DocumentRoot` default `C:/xampp/htdocs`, redirect ke `/dashboard/`) — app sungguhan hanya jalan via `php artisan serve` di port 8000.
+
+**Pembuktian lewat logging sementara** (`file_put_contents` 1 baris di awal & sebelum `return` sukses `ChatbotController::chat()`, ke `storage/logs/debug_chat_realtime.log` — **masih ada di kode saat ini, BELUM dihapus**, lihat catatan penutup) — mengonfirmasi: request sampai ke Laravel, Laravel terima balasan Flask yang identik dengan apa yang di-relay ke browser, dan Network tab browser (raw JSON, bukan hasil render) menunjukkan teks itu SAMA dengan yang di-log. Rantai server→browser terbukti bersih.
+
+**Root cause sebenarnya**: `select_best_variant()` (`modules/knowledge_retriever.py:145-167`) memilih varian jawaban dari pool `responses.<intent>` di `academy_enhanced.json` berdasarkan skor kemiripan ke query. Untuk query generik (mis. "apa itu X", "jadwal kelas kapan"), beberapa varian pool bisa **skor identik (tie eksak)** karena kata pembeda antar varian tidak muncul di query — hanya kata yang sama di semua varian ("academy next top model") yang menyumbang skor. Tie-break lama: `top.sort(key=len)` lalu ambil `top[0]` — **selalu pilih varian TERPENDEK secara karakter**, deterministik. Akibatnya varian lain di pool **starvation permanen**, tidak pernah terpilih untuk query sejenis itu — user selalu melihat "jawaban yang sama" dan mengiranya cache/stale, padahal itu Flask yang genuinely SELALU balas varian yang sama karena tie-break-nya deterministik terhadap panjang string, bukan relevansi.
+
+**4 field yang terbukti kena** (diuji dengan `rank_variants()` sungguhan, bukan simulasi manual):
+| Field | Pool size | Contoh query tie |
+|---|---|---|
+| `about_academy` | 3 | "apa itu academy next top model" (3-way tie eksak) |
+| `registration_requirements` | 2 | "apa syarat pendaftaran" (2-way tie eksak) |
+| `homepage_info` | 5 | "siapa owner academy" (3-way tie di skor tertinggi) |
+| `schedule_info` | 3 | "jadwal kelas kapan" (2-way tie di skor tertinggi) |
+
+Field lain yang general/multi-varian (`programs_info`, `registration_steps`, `contact_admin`, `location_info`) diuji dengan query representatif — **tidak tie**, pemenang jelas berbeda skor, aman.
+
+**Fix — commit `cab631a`**: `select_best_variant()` diubah HANYA di jalur tie (`len(top) > 1`) — `top.sort(key=len)` + ambil `top[0]` diganti `random.choice(top)`. Jalur normal (1 pemenang skor jelas) sama sekali tidak tersentuh. Parameter `prefer_shortest_on_tie` dipertahankan namanya (tidak di-rename) untuk minimalkan diff; tidak ada caller yang memanggilnya secara eksplisit (`app.py:444`, `app.py:2407`, `test_knowledge_retrieval.py:121` semua pakai default). Diverifikasi: 20x run untuk 2 query `about_academy` dan 10x run untuk masing-masing 3 field lain — semua varian yang tadinya starvation sekarang muncul dengan distribusi wajar; varian yang memang kalah skor (bukan bagian tie) tetap 0x, sesuai harapan.
+
+**Efek samping ke regression suite** (lihat §4 untuk detail) — konten yang sekarang genuinely random per-run untuk 4 field ini butuh mode perbandingan baru (`--tolerate-variant-tie`) supaya tidak jadi false-positive "BERUBAH", tanpa menutupi bug asli (diverifikasi negatif: reply yang disabotase 1 karakter tetap terdeteksi BERUBAH).
+
+**Catatan penutup — belum dibereskan, perlu keputusan user:**
+- `storage/logs/debug_chat_realtime.log` dan 2 blok logging sementara di `ChatbotController::chat()` (Laravel) **masih ada di kode**, sengaja belum dihapus karena investigasi ini baru selesai di sesi yang sama. Perlu dibersihkan di sesi berikutnya (atau sekarang, kalau diminta).
+
 ---
 
 ## 4. Regression Suite
 
-**File:** `chatbot_hybrid/regression_suite.py` (pertama kali commit `f9d5235`, mode `--ignore-wrapper` ditambahkan di `c44ef74`).
+**File:** `chatbot_hybrid/regression_suite.py` (pertama kali commit `f9d5235`, mode `--ignore-wrapper` ditambahkan di `c44ef74`, mode `--tolerate-variant-tie` + `compare_tolerant_variants()` ditambahkan di `56563c1`).
 
 **Baseline yang ADA di repo (persisten, ter-commit):**
-- `chatbot_hybrid/regression_baseline_post_batch1.json` (commit `70b94ab`) — snapshot 94 query, diambil SETELAH Batch 1 (fix BUG-1/2/4) diterapkan. **Ini baseline standar yang dipakai konsisten di SEMUA batch/fix sejak itu** — jangan bikin baseline baru kecuali diminta eksplisit.
+- **`chatbot_hybrid/regression_baseline_post_variant_tie_fix.json`** (commit `2563da0`) — **BASELINE RUJUKAN TERBARU, PAKAI INI untuk audit berikutnya.** Snapshot 94 query, diambil SETELAH fix random tie-break diterapkan (jadi sudah mencakup SEMUA fix sampai sesi ini, termasuk Batch 1-4, Tahap 4-5, Grup A-D, dan fix tie-break). Diverifikasi self-consistent 3x run berturut-turut → 94/94 SAMA dengan `--ignore-wrapper --tolerate-variant-tie`.
+- `chatbot_hybrid/regression_baseline_post_batch1.json` (commit `70b94ab`) — snapshot LAMA, diambil SETELAH Batch 1 saja (fix BUG-1/2/4), SEBELUM Batch 2-4/Tahap 4-5/Grup A-D/fix tie-break. **Dipertahankan sebagai arsip histori** (bukti before/after tiap batch dari awal), TAPI jangan dipakai lagi sebagai baseline pembanding rutin — akan selalu menunjukkan 5 "BERUBAH" yang sudah dijelaskan di bawah (bukan regresi, cuma baseline-nya sendiri yang basi).
 
 **Baseline yang PERNAH dipakai tapi TIDAK persisten (cuma di scratchpad sesi, sudah hilang):**
 - `baseline_pre_batch1.json` — snapshot sebelum Batch 1, dipakai sekali untuk membuktikan before/after Batch 1 sendiri, tidak pernah di-commit ke repo.
 
-**Cara pakai:**
+**Cara pakai (standar mulai sekarang):**
 ```bash
 # Jalankan semua 94 query, cetak ke stdout saja:
 python regression_suite.py
 
-# Jalankan + simpan hasil + bandingkan dengan baseline (mode toleran-noise, WAJIB dipakai):
-python regression_suite.py --quiet --output hasil.json --compare-against regression_baseline_post_batch1.json --ignore-wrapper
+# Jalankan + simpan hasil + bandingkan dengan baseline TERBARU
+# (--ignore-wrapper WAJIB, --tolerate-variant-tie WAJIB sejak fix tie-break):
+python regression_suite.py --quiet --output hasil.json \
+    --compare-against regression_baseline_post_variant_tie_fix.json \
+    --ignore-wrapper --tolerate-variant-tie
 ```
-`--ignore-wrapper` **WAJIB** dipakai untuk perbandingan — tanpa ini, variasi kalimat pembuka/penutup acak dari `nlu_engine.py` (greeting/transition templates, `random.choice`) akan salah ditandai "BERUBAH" padahal isi jawabannya sama persis (dibuktikan: re-run 2x kode IDENTIK bisa menghasilkan 4 "BERUBAH" palsu di mode strict, 0 di mode `--ignore-wrapper`).
+- `--ignore-wrapper` — abaikan variasi kalimat pembuka/penutup/transisi ACAK dari `nlu_engine.py` (`random.choice` di greeting/transition templates) yang bukan bagian isi jawaban sebenarnya.
+- `--tolerate-variant-tie` — **WAJIB dipakai bersama `--ignore-wrapper` sejak fix random tie-break** (lihat Bagian 2 sesi ini). 4 field (`about_academy`, `registration_requirements`, `homepage_info`, `schedule_info`) punya pool varian yang skornya tie untuk query umum — `select_best_variant()` sekarang sengaja memilih ACAK di antara yang tie (bukan lagi selalu varian terpendek), supaya semua varian SSOT terpakai bergantian. Tanpa flag ini, query yang menyentuh 4 field itu akan salah ditandai "BERUBAH" padahal cuma varian pool yang berbeda (bukti: run 5x berturut-turut, `jadwal kelas`/`jadwl kelas kpan` flip-flop antar 2 varian). **Flag ini TETAP memvalidasi keanggotaan pool** (bukan skip buta) — reply yang bukan anggota pool sah tetap ditandai BERUBAH (diverifikasi negatif dengan reply yang sengaja disabotase 1 karakter).
 
-**7 query yang SELALU muncul "BERUBAH" dibanding baseline — INI BUKAN REGRESI, sudah dijelaskan:**
+**Terhadap baseline TERBARU (`regression_baseline_post_variant_tie_fix.json`) dengan kedua flag: seharusnya 94/94 SAMA, 0 BERUBAH.** Kalau ada yang BERUBAH, itu regresi asli — investigasi.
+
+**Terhadap baseline LAMA (`regression_baseline_post_batch1.json`, arsip histori) dengan kedua flag — 5 query masih SELALU "BERUBAH" (turun dari 7 sebelum fix tie-break; 2 query schedule_info sekarang berhasil ditoleransi dengan benar). INI BUKAN REGRESI:**
 | Query | Fix yang menyebabkan perubahan |
 |---|---|
-| `jadwal kelas` | BUG-5 (Batch 3) — sekarang benar jawab jadwal, bukan lokasi |
-| `jadwl kelas kpan` (typo) | BUG-5 (Batch 3), jalur Exact-QA — sama |
 | `model unavailable` | BUG-3 (Batch 2) — sekarang benar masuk list (kosong, graceful), bukan clarification |
 | `model tidak tersedia` | BUG-3 (Batch 2) — sama |
 | `model usia 15` | BUG-3+BUG-10 (Batch 2) — sekarang benar list 3 model, bukan NB registration_info |
 | `model usia 10-15` | BUG-3+BUG-10 (Batch 2) — sekarang benar list 13 model dengan rentang benar |
 | `usia berapa saja model yang terdaftar` | BUG-6 (Batch 4) — sekarang fallback jujur "belum tersedia", bukan count menyesatkan |
 
-Kalau suatu saat jumlah "BERUBAH" **lebih dari 7** atau salah satu dari 7 di atas TIDAK muncul, itu baru perlu diinvestigasi sebagai regresi/perubahan tak terduga.
+(`jadwal kelas` dan `jadwl kelas kpan` — dulu ada di daftar 7, sekarang TIDAK muncul lagi terhadap baseline lama karena `--tolerate-variant-tie` benar mengenali keduanya sebagai varian sah `schedule_info`, bukan perubahan perilaku.)
+
+Kalau suatu saat jumlah "BERUBAH" terhadap baseline TERBARU **lebih dari 0**, atau terhadap baseline LAMA **lebih dari 5**/salah satu dari 5 di atas TIDAK muncul, itu baru perlu diinvestigasi sebagai regresi/perubahan tak terduga.
 
 **Query tambahan yang TIDAK ada di 94-suite** (dipakai manual untuk Grup A-D, Tahap 4/5, dan bug sampingan model_status) — lihat detail di §3, tidak ada file terpisah untuk kumpulan query ini, dijalankan ad-hoc via `test_client()` tiap kali diperlukan.
 
@@ -175,12 +213,18 @@ Kalau suatu saat jumlah "BERUBAH" **lebih dari 7** atau salah satu dari 7 di ata
 8. **`technical`/`join_registration_info` stale di `label_mapping.json`** — **WON'T FIX**, dampak nol (file ini terbukti hanya dibaca 1 endpoint informasional `/intents`, tidak pernah memengaruhi routing).
 9. **Tahap 6 — refactor `chat()` jadi modular** — **BELUM DIKERJAKAN SAMA SEKALI**. `chat()` saat ini adalah satu fungsi raksasa (~1000+ baris) dengan banyak layer sekuensial dan (dikonfirmasi Tahap 2) setidaknya 1 blok kode duplikat/tidak terjangkau (Layer "2.1-2.3" di app.py yang secara struktural tidak pernah dieksekusi karena Layer 4 sudah `return` duluan untuk kondisi identik — belum pernah dihapus). Murni maintainability, DITUNDA karena risiko tinggi (menyentuh struktur inti routing) — perlu sesi terpisah dengan rencana matang.
 10. **Bagian 1 sesi ini**: tidak ditemukan bug baru (stale process, sudah confirmed resolved dengan sendirinya) — tidak ada item baru untuk ditambahkan di sini.
+11. **Bagian 2 sesi ini**: root cause "layer cache terpisah" ternyata random tie-break starvation di `select_best_variant()` — **SUDAH DIPERBAIKI**, lihat §3 Bagian 2 dan commit `cab631a`/`56563c1`/`2563da0`. Tidak ada item terbuka baru dari investigasi ini sendiri.
+12. **Logging debug sementara BELUM dihapus** — `storage/logs/debug_chat_realtime.log` dan 2 blok `file_put_contents()` di `app/Http/Controllers/ChatbotController.php::chat()` (awal fungsi + sebelum `return` sukses) dipasang untuk trace investigasi Bagian 2, masih aktif di kode saat ini. Perlu dibersihkan (hapus 2 blok logging + file log) di sesi berikutnya kalau tidak dibutuhkan lagi.
 
 ---
 
 ## 6. Daftar commit git lengkap
 
 ```
+2563da0 test: add regression baseline snapshot post-variant-tie-fix
+56563c1 test: add --tolerate-variant-tie mode to regression suite
+cab631a fix: random tie-break for select_best_variant() to prevent permanent variant starvation
+602208d docs: add audit progress handoff document
 3bc0855 Grup D: add about_academy and homepage_info to ordered_checks + _answer_for_intent (fixes silent drop in multi-intent combinations)
 d80ec9d Fix is_model_status_query() false-positive on 'Academy Next Top Model' as sentence subject (negative lookbehind on 'top ')
 16aba17 Grup C: split become_model_info variant for yes/no confirmation questions vs how-to steps (deterministic via variant_filter_keywords, both pools isolated)
