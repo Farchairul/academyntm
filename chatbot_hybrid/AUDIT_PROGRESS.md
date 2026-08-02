@@ -260,6 +260,56 @@ Baseline baru `regression_baseline_post_bagianA_bagianC_fix.json` (commit `26434
 
 ---
 
+## Bagian 8 (sesi ini) — Admin Panel Laravel: security fix, Activity Report rebuild, cleanup CSS
+
+**Beda scope dari Bagian 1-7:** bagian ini murni tentang **Admin Panel Laravel** (`routes/web.php`, `app/Http/Controllers/ChatbotController.php`, `resources/views/admin_*.blade.php`) — BUKAN logic NLU/retrieval Python yang dilindungi guardrail di §2. Tidak ada satu pun file Python yang tersentuh di seluruh Task 1-3 sesi ini (dikonfirmasi eksplisit tiap tahap via `git status` + regression suite 94/94 tetap 0 BERUBAH setiap kali).
+
+**Konteks penting sebelum Task 1 dimulai:** hampir seluruh Admin Panel (routing chatbot, `ChatbotController`, `EnsureUserIsAdmin` middleware, semua view `admin_chatbot_*`/`admin_intents`/`admin_chat_logs`, OTP system, dan banyak fitur lain yang WIP seperti `ContractController`/`PaymentService`/`TwoFactorAuthService`/`CloudBackupService`) sudah ada di working tree tapi **belum pernah ter-commit sama sekali** — commit terakhir sebelum sesi ini (`9c024d0`) bahkan tidak punya satu baris pun route `/chatbot/*`. Sebelum bisa mengerjakan Task 1 (yang subjeknya adalah salah satu route di dalam kode belum-committed itu), seluruh working tree itu di-commit dulu sebagai baseline terpisah (`574c4a1`) supaya fix keamanannya bisa jadi commit tersendiri yang revertible tanpa ikut menghapus pekerjaan lain.
+
+### Task 1 — Security: `/chatbot/train` tanpa middleware auth
+
+**Root cause:** route `POST /chatbot/train` (dipanggil tombol "Sync & Retrain AI") ada di luar `Route::middleware(['auth','admin'])` group — siapa pun tanpa login bisa memicu job retraining.
+
+**Fix — commit `beab450`** (terpisah dari baseline `574c4a1`): pindahkan route itu ke dalam grup `['auth','admin']` yang sama dengan endpoint admin chatbot lain. Diff HANYA 2 baris di `routes/web.php`.
+
+**Verifikasi:**
+- Tanpa login: `POST /chatbot/train` → 401 (JSON/AJAX) / 302 ke `/login` (browser) — sebelumnya diterima langsung.
+- Admin login: diverifikasi via Laravel feature test (`actingAs` role admin) — lolos middleware sampai ke controller, tidak 401/403/302.
+- Efek samping ditemukan & dilaporkan (bukan bug baru): `ChatbotController::train()` (sudah ter-commit sejak `30b5739`) memanggil `App\Jobs\ProcessChatbotTraining` yang sebelumnya TIDAK PERNAH ter-commit — akan crash "Class not found" di clone bersih. Ter-resolve otomatis begitu baseline `574c4a1` commit (file Job-nya memang sudah ada di disk, cuma belum masuk git).
+
+### Task 2 — Chat Logs (mockup) dihapus, Activity Report dibangun ulang jadi fungsional
+
+**Temuan kritis sebelum implementasi:** `ChatbotController::adminAnalytics()`/`buildAdminReportData()` mengecek 2 file SQLite kandidat, urutan lama mengecek `chatbot_hybrid/logs_db/chat_logs.db` LEBIH DULU — file ini ADA tapi tabel `chat_logs`-nya 0 baris (folder `logs_db/` terbukti orphan, tidak direferensikan modul Python manapun). Akibatnya dashboard utama DAN Activity Report **selalu menampilkan 0 percakapan**, padahal `chatbot_hybrid/chat_logs.db` (yang benar-benar ditulis `modules/chat_logger.py`) punya 987+ baris data asli.
+
+**Fix — commit `519a7be`:**
+- `resolveChatLogDbPath()`: urutan kandidat ditukar — `chatbot_hybrid/chat_logs.db` dicek duluan.
+- `admin_chat_logs.blade.php` **DIHAPUS** — halaman ini 100% mockup statis (semua data hardcoded termasuk tanggal palsu di masa depan `2026-04-26`), TIDAK PERNAH terhubung ke `chat_logs.db` sama sekali. Route + link sidebar-nya ikut dihapus.
+- `admin_chatbot_report.blade.php` (Activity Report) dirombak: 4 stat card yang duplikat dengan dashboard utama dihapus; ditambah filter FUNGSIONAL (tanggal, intent, keyword, status handoff) via GET query string; ditambah export CSV yang mewarisi filter aktif; ditambah modal "Lihat Detail" per baris (vanilla JS, dibangun pakai `textContent`/DOM API — bukan `innerHTML` — supaya tidak stored-XSS kalau ada pesan chat yang pernah berisi tag HTML).
+- Sidebar label `cb_sidebar_intents`: "Intent Management" → "FAQ Management" (id/en), plus 3 teks hardcoded senada di `admin_intents.blade.php`.
+- Dashboard: tombol Quick Action baru "Buka Activity Report" di samping tombol "Buka Laporan" (Evaluation Report) yang sudah ada.
+
+**Verifikasi:** `total_conversations` 987 (dulu 0); filter by intent & by keyword diuji — tabel benar-benar menyempit sesuai kondisi (diverifikasi tiap baris hasil filter keyword genuinely mengandung keyword-nya, bukan cuma "tampilan berubah"); export CSV isi-nya diverifikasi ikut filter aktif (semua baris `intent=schedule_info` saat filter itu aktif); modal detail diverifikasi untuk 2 baris berbeda — `data-*` attribute per tombol dicocokkan langsung ke isi DB (id, session_id, user_message) untuk membuktikan tidak tertukar antar baris. Regression suite 94/94 SAMA.
+
+### Task 3 — Audit tombol + tampilan, lalu perbaikan CSS terpilih
+
+**Audit tombol (read-only):** semua tombol di 4 halaman admin yang tersisa (Dashboard, FAQ Management, Evaluation Report, Activity Report) **sudah bekerja** — tidak ada placeholder lagi setelah Chat Logs mockup dihapus di Task 2. Ditemukan 1 file mati: `admin_model_training.blade.php` (route `/admin/model-training` cuma `redirect()`, view ini tidak pernah dipanggil `view()` di mana pun).
+
+**Audit tampilan (bug CSS nyata, dibuktikan lewat compiled CSS, bukan opini desain):** admin panel memuat Tailwind lewat bundle statis precompiled `tailwindcss@2.2.19` dari CDN jsdelivr (BUKAN Play CDN yang JIT-compile apa saja) — siapa pun yang menulis syntax Tailwind v3 (bracket arbitrary-value, `line-clamp-*`, varian `disabled:` yang tidak diaktifkan default di v2) dapat kode yang terlihat benar tapi diam-diam 0 efek, tanpa error/warning apa pun. Dikonfirmasi dengan download langsung file CSS terkompilasi dan grep literal tiap class yang dicurigai.
+
+7 item ditemukan, **3 diperbaiki sesi ini (commit `df6cdd2`)**, 4 dicatat sebagai backlog (lihat §5):
+
+1. `xl:grid-cols-[minmax(0,1fr)_430px]` (`admin_chatbot_management.blade.php`) — FIXED. Diganti class custom `.dashboard-hero-grid` (CSS ditambahkan ke `<style>` lokal file yang sama, pola sudah ada sebelumnya di file itu). Diverifikasi: render 1-kolom di bawah 1280px, 2-kolom (konten + 430px) di atas 1280px — dibuktikan via snapshot HTML halaman asli (lihat catatan verifikasi di bawah).
+2. `max-h-[900px]` (file sama) — FIXED. Diganti `.max-h-900`.
+7. `disabled:opacity-50` (4 tombol, 2 di dashboard + 2 di FAQ Management) — FIXED. Dihapus dari markup, diganti rule semantik `button:disabled { opacity:.5; cursor:not-allowed; }` di `<style>` lokal masing-masing file (supaya tidak mati lagi kalau ada yang rename class Tailwind-nya di masa depan). Diverifikasi: computed style sebelum/sesudah `disabled=true` untuk ke-4 tombol — opacity 1→0.5, cursor pointer→not-allowed.
+
+**Catatan metodologi verifikasi visual:** karena login browser butuh mengetik password (walau cuma password sementara buatan sendiri untuk QA), itu diblokir classifier keamanan environment — sesuai desain, tidak dilanggar/di-workaround. Verifikasi visual dilakukan lewat snapshot HTML asli halaman ter-autentikasi (diambil via Laravel feature test `actingAs()`, BUKAN login form sungguhan) yang dibuka sebagai file statis di browser, plus inspeksi `getComputedStyle()` langsung — hasilnya identik dengan apa yang akan dilihat admin sungguhan karena HTML/CSS-nya sama persis, cuma data JS `fetch()` yang tidak aktif (tidak relevan untuk verifikasi CSS/layout).
+
+**Housekeeping (commit `df6cdd2`, sama dengan fix CSS di atas):**
+- `resources/views/admin_model_training.blade.php` dihapus (dead file, dikonfirmasi 0 referensi `view('admin_model_training')` di seluruh codebase sebelum dihapus). Route redirect-nya TETAP ada (tidak butuh view).
+- `chatbot_hybrid/logs_db/` (folder + `chat_logs.db`, `chatbot_analytics.db`, `chatbot_feedback.db`) dihapus — dikonfirmasi ORPHAN sepenuhnya: tidak direferensikan modul Python manapun (`analytics_system.py`/`feedback_system.py` yang "harusnya" pakai nama file itu bahkan tidak di-import `app.py`), dan satu-satunya tabel berisi data (`session_summary`, 460 baris) terbukti cuma snapshot BASI dari sebelum tanggal file (11 April) — `chatbot_hybrid/chat_logs.db` yang aktif punya versi tabel yang sama dengan 918 baris (lebih lengkap), jadi tidak ada data unik yang hilang.
+
+---
+
 ## 4. Regression Suite
 
 **File:** `chatbot_hybrid/regression_suite.py` (pertama kali commit `f9d5235`, mode `--ignore-wrapper` ditambahkan di `c44ef74`, mode `--tolerate-variant-tie` + `compare_tolerant_variants()` ditambahkan di `56563c1`).
@@ -329,13 +379,28 @@ Kalau suatu saat jumlah "BERUBAH" terhadap baseline TERBARU **lebih dari 0**, at
     - **Sub-kasus "jadwal+lokasi"** (`schedule_info.location_only` field, keyword `"di mana jadwal"`) — **FIXED SEBAGIAN**, commit `77a2b2a`. Instance keyword itu sudah dihapus, TAPI ditemukan instance BARU: keyword `"lokasi kelas"` (dipertahankan di field yang sama, terbukti aman terhadap query mentah) TERNYATA JUGA rentan lewat teks HASIL reference resolution (`"lokasinya"` → `"lokasi academy"`, menambahkan token "lokasi" yang sebelumnya tidak ada). "Jadwal kelas kapan dan di mana lokasinya?" MASIH cuma tampilkan bagian lokasi, bagian jadwal hilang. **KEPUTUSAN (Bagian 7): DITUTUP sebagai known limitation, TIDAK ditambal lagi dengan pola keyword-removal yang sama** (terbukti whack-a-mole). Eskalasi ke perbaikan sistemik (item #21) di sesi audit terpisah.
 19. **Multi-intent gagal terdeteksi untuk kombinasi baru** — "program+owner" dan "daftar+program" tidak terdeteksi sebagai multi-intent sama sekali (`is_homepage_info_query()`/`is_program_query()` gagal match di kalimat gabungan). Beda dari #18: ini gap di level detector (app.py) untuk PASANGAN intent yang BELUM dicoba, bukan field-scoring hijack. Ditemukan Bagian 5B, pola serupa Grup D tapi kombinasi intent berbeda. Belum diperbaiki.
 20. **NB class `registration_info` tidak punya handler konten** — sering diklasifikasi dengan confidence TINGGI (0.6-0.97, termasuk untuk pertanyaan tak relevan seperti "1+1 berapa?") tapi selalu fallback "informasi belum tersedia" — kontradiktif dengan confidence tinggi yang ditampilkan ke user. Ditemukan Bagian 5B. Menyentuh klasifikasi NB (dilindungi) — perlu keputusan: kasih `registration_info` konten nyata, atau investigasi kenapa NB sering salah prediksi ke kelas ini.
-21. **DITUNDA per keputusan eksplisit user (item #18, sesi ini): perbaikan sistemik `_score_field()` (Opsi 1) atau per-fragment answer routing (Opsi 3).** Root cause item #18 adalah pola UMUM (order-independent token matching di `modules/knowledge_retriever.py:_score_field()`), bukan spesifik ke 2 field yang sudah ditambal. Opsi 2 (tambal keyword per-field, sudah dijalankan untuk 2 field) TERBUKTI whack-a-mole — bisa saja ada field `redirect_intent` LAIN yang belum ketahuan bermasalah, cuma belum ketemu kombinasi query yang memicunya (persis seperti "lokasi kelas" yang baru ketahuan di item #18 setelah "di mana jadwal" ditambal). Opsi 1 (ubah algoritma `_score_field()` supaya butuh kedekatan frasa, bukan cuma semua token ada di mana saja) butuh audit seluas BUG-5 (scan SEMUA field, cek regresi) karena fungsi ini dipakai di seluruh knowledge base. Opsi 3 (per-intent answer pakai fragmen kalimat spesifik, bukan kalimat penuh, di `handle_multi_intent()`/`detect_all_topic_intents()`) scope lebih kecil (cuma jalur multi-intent) tapi butuh restrukturisasi return value. **Perlu sesi terpisah dengan rencana matang untuk salah satu opsi ini.**
+21. **DITUNDA per keputusan eksplisit user (item #18, sesi ini): perbaikan sistemik `_score_field()` (Opsi 1) atau per-fragment answer routing (Opsi 3).** Root cause item #18 adalah pola UMUM (order-independent token matching di `modules/knowledge_retriever.py:_score_field()`), bukan spesifik ke 2 field yang sudah ditambal. Opsi 2 (tambal keyword per-field, sudah dijalankan untuk 2 field) TERBUKTI whack-a-mole — bisa saja ada field `redirect_intent` LAIN yang belum ketahuan bermasalah, cuma belum ketemu kombinasi query yang memicunya (persis seperti "lokasi kelas" yang baru ketahuan di item #18 setelah "di mana jadwal" ditambal). Opsi 1 (ubah algoritma `_score_field()` supaya butuh kedekatan frasa, bukan cuma semua token ada di mana saja) butuh audit seluas BUG-5 (scan SEMUA field, cek regresi) karena fungsi ini dipakai di seluruh knowledge base. Opsi 3 (per-intent answer pakai fragmen kalimat spesifik, bukan kalimat penuh, di `handle_multi_intent()`/`detect_all_topic_intents()`) scope lebih kecil (cuma jalur multi-intent) tapi butuh restrukturisasi return value. **Perlu sesi terpisah dengan rencana matang untuk salah satu opsi ini. INI ITEM PRIORITAS TERTINGGI YANG MASIH TERBUKA — belum tersentuh sama sekali di Bagian 8 (Admin Panel), karena Bagian 8 scope-nya Laravel bukan Python.**
+
+### Backlog dari Bagian 8 (Admin Panel Laravel, sesi ini)
+
+22. **4 temuan CSS ringan dari audit Task 3 — SENGAJA TIDAK diperbaiki sesi ini** (keputusan eksplisit user, prioritas rendah karena dampak visual minimal/redundan):
+    - `min-w-[180px]`/`[160px]`/`[140px]`/`[150px]`/`[170px]`/`[130px]` pada 6 tombol Quick Action dashboard (`admin_chatbot_management.blade.php:85-110`) — dead class (bracket arbitrary-value tidak ada di bundle Tailwind v2.2.19 statis yang dipakai), tombol tetap berfungsi penuh tapi lebar tidak seragam.
+    - `min-w-[120px]` pada sel confidence bar dashboard (`admin_chatbot_management.blade.php:228`) — dead class, dampak visual minimal (sel tabel).
+    - `min-w-[20px]` pada 5 ikon sidebar (`partials/admin_sidebar_chatbot.blade.php`) — dead class tapi REDUNDAN (ikon sudah punya `w-5` yang berfungsi normal), jadi tanpa dampak visual sama sekali.
+    - `line-clamp-4` pada kolom Respons di FAQ Management (`admin_intents.blade.php:121`) — dead class (utility ini baru masuk core Tailwind v3.3), dampak kecil karena teks sudah dipotong duluan oleh JS `shorten(text, 180)` sebelum dirender.
+23. **Root cause umum untuk item #22 (dan #1/#2/#7 yang sudah diperbaiki Bagian 8): admin panel memuat Tailwind via bundle CSS statis precompiled `tailwindcss@2.2.19` dari CDN jsdelivr, BUKAN Play CDN (`cdn.tailwindcss.com`) yang JIT-compile class apa saja.** Siapa pun yang menulis syntax Tailwind v3 (notasi bracket arbitrary-value `[...]`, utility `line-clamp-*`, varian yang tidak diaktifkan default seperti `disabled:opacity-*`) akan dapat kode yang terlihat benar secara sintaks tapi **diam-diam 0 efek, tanpa error/warning apa pun** — silent no-op. **Catatan untuk siapa pun yang menulis CSS baru di halaman admin ini ke depannya**: sebelum pakai notasi bracket `[...]` atau utility yang terasa "baru", cek dulu apakah class itu benar-benar ada di `https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css` (bisa langsung `curl` lalu `grep` nama class-nya) — kalau tidak ada, pakai custom CSS kecil di `<style>` lokal file yang sama (pola yang sudah dipakai konsisten di semua halaman admin ini), bukan asumsikan Tailwind akan otomatis meng-compile-nya.
+24. **`admin/chatbot-clear-logs` dan sejenisnya di `bootstrap/app.php`'s `validateCsrfTokens(except: [...])` mengecualikan seluruh `chatbot/*` (termasuk `/chatbot/train`) dari CSRF protection** — ditemukan sekilas saat investigasi Task 1 (bukan bug yang diperbaiki sesi ini, sekadar dicatat). Endpoint ini sekarang sudah dilindungi auth+admin middleware (Task 1), jadi risiko CSRF murni untuk endpoint ini sudah berkurang jauh (butuh sesi admin valid dulu), tapi tetap layak dipertimbangkan apakah pengecualian CSRF sebesar itu (`chatbot/*` wildcard, bukan cuma `/chatbot/train`) benar-benar perlu semuanya atau bisa dipersempit.
 
 ---
 
 ## 6. Daftar commit git lengkap
 
 ```
+df6cdd2 fix(admin): repair dead Tailwind v3-style classes on admin chatbot pages; remove orphaned artifacts
+519a7be feat(admin): rebuild Activity Report with real data, filters, export, and detail view; remove static Chat Logs mockup
+beab450 fix(security): require auth middleware for /chatbot/train route
+574c4a1 chore: commit baseline - admin chatbot panel, WIP features (OTP/Contract/Payment/2FA/CloudBackup - belum semua wired/tested), migrations, cleanup
+9c024d0 docs: document Bagian 7 (A5 permanent fix, item #18 closed as known limitation)
 0cceb6c fix: A5 - broaden clarification options for ambiguous queries
 77a2b2a fix: remove schedule_info.location_only keyword causing multi-intent hijack (item #18, partial)
 e8d0e2d fix: narrow registration_requirements.payment keyword to avoid multi-intent hijack (item #18)
