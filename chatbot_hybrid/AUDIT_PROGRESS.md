@@ -310,7 +310,7 @@ Baseline baru `regression_baseline_post_bagianA_bagianC_fix.json` (commit `26434
 
 ---
 
-## Bagian 9 (sesi ini) — Item #21: audit sistemik `_score_field()` + fix Opsi 3 (SEBAGIAN)
+## Bagian 9 (sesi ini) — Item #21: audit sistemik `_score_field()` + fix Opsi 3 + Opsi 1
 
 **Catatan penting:** audit lengkap item #21 awalnya cuma disampaikan sebagai laporan chat (tidak ditulis ke file ini saat itu). Bagian ini mengonsolidasikan audit tersebut PLUS hasil eksekusi fix, jadi satu-satunya sumber tercatat untuk seluruh item #21.
 
@@ -359,7 +359,39 @@ Plus 1 field kategori RENDAH (same-intent, salah sub-field bukan salah topik): `
 
 **Regression suite:** 94/94 SAMA, 0 BERUBAH terhadap `regression_baseline_post_bagianA_bagianC_fix.json`.
 
-**Status akhir item #21: SEBAGIAN SELESAI.** `location_only` (known limitation lama) TERTUTUP PENUH. 2 dari 6 field `become_model_info` baru TERTUTUP. `registration_requirements.payment` (celah lama lainnya) **MASIH TERBUKA** meski awalnya diasumsikan fix ini akan menutupnya sekaligus — asumsi itu terbukti salah. 5 kasus sisa butuh pendekatan tambahan (Opsi 1 audit kelayakan sedang berjalan, lihat backlog item #25).
+**Status setelah Opsi 3 saja: SEBAGIAN SELESAI.** `location_only` (known limitation lama) TERTUTUP PENUH. 2 dari 6 field `become_model_info` baru TERTUTUP. `registration_requirements.payment` (celah lama lainnya) **MASIH TERBUKA** meski awalnya diasumsikan fix ini akan menutupnya sekaligus — asumsi itu terbukti salah. 5 kasus sisa butuh pendekatan tambahan.
+
+### Opsi 1 — audit kelayakan + eksekusi, commit `5c4cf13`
+
+**Audit kelayakan:** `modules/knowledge_retriever.py` dikonfirmasi 0 import dari `app.py` (cuma stdlib) — manggil balik `detect_all_topic_intents()` (didefinisikan di `app.py`) dari dalam modul ini akan circular import DAN salah arah arsitektur. Alternatif: teruskan flag `suppress_redirect_fields: bool` dari caller yang SUDAH tahu hasil deteksi topik, bukan modul scorer manggil balik ke atas.
+
+**Temuan penting saat audit:** 5 fungsi `get_X_knowledge()` (`get_registration_requirements_knowledge`, `get_registration_steps_knowledge`, `get_photo_upload_knowledge`, `get_schedule_knowledge`, `get_become_model_knowledge`) ternyata dipanggil dari **DUA** tempat, bukan satu — `_answer_for_intent()` (jalur multi-intent, `app.py:2218`) DAN `retrieve_academy_topic_reply()` (jalur single-topic, `app.py:2067`, via referensi fungsi di list `topic_handlers` — luput dari grep literal pertama). Jadi flag suppression WAJIB eksplisit (default `False`), tidak bisa diasumsikan implisit dari "dipanggil lewat fungsi ini = pasti multi-intent".
+
+**Simulasi sebelum eksekusi:** 6/6 kasus hijack sisa akan tertutup (general/full menang) kalau field `redirect_intent` dipaksa skor 0 saat flag aktif; 8/8 field redirect diuji ulang genuine query-nya sendiri dengan flag TIDAK aktif — skor identik 100% dengan sebelum perubahan (0 dampak ke jalur single-topic).
+
+**Eksekusi:** tambah param `suppress_redirect_fields: bool = False` ke `select_knowledge_answer()` + `pick_academy_response()` (`knowledge_retriever.py`), diteruskan lewat `_pick_academy_response()` + 5 fungsi `get_X_knowledge()` (`app.py`) — SEMUA default `False`, 0 titik lama berubah perilaku. HANYA `_answer_for_intent()` (satu-satunya caller adalah `handle_multi_intent()`, sudah menjamin `len(intents) >= 2`) yang eksplisit set `suppress_redirect_fields=True` di 5 pemanggilannya.
+
+**Verifikasi field-level (langsung, bukan simulasi):** SEMUA 8 kasus hijack dikonfirmasi tertutup via pemanggilan langsung `_answer_for_intent()` — tiap topik sekarang mengembalikan jawaban genuine miliknya sendiri, bukan lagi redirect ke topik lain.
+
+**Verifikasi single-topic (lewat `/chat` ASLI, bukan pemanggilan internal):** ke-8 field redirect diuji ulang dengan query genuine masing-masing lewat HTTP `/chat` sungguhan — SEMUA 8 tetap redirect ke target aslinya seperti sebelum perubahan (mis. `"kelas dimana lokasinya"` tetap dijawab dengan lokasi, `"apa syarat jadi model"` tetap dijawab dengan syarat pendaftaran). 0 dampak dikonfirmasi di level HTTP nyata, bukan cuma fungsi internal.
+
+**Regression suite:** 94/94 SAMA, 0 BERUBAH.
+
+**TEMUAN BARU saat verifikasi end-to-end lewat `handle_multi_intent()` — jawaban GABUNGAN (bukan per-topik) untuk 3 dari 6 kasus `become_model_info` masih cuma tampilkan 1 topik:**
+
+| Kombinasi | `_answer_for_intent` per-topik benar? | Jawaban gabungan FINAL tampilkan keduanya? |
+|---|---|---|
+| `become_model_info` + `schedule_info` | ✅ ya | ❌ cuma jadwal |
+| `become_model_info` + `programs_info` | ✅ ya | ❌ cuma program |
+| `become_model_info` + `photo_upload` | ✅ ya | ❌ cuma foto |
+| `become_model_info` + `registration_steps` | — | N/A, gap detector lama (item #19), BUKAN regresi dari fix ini |
+| `registration_requirements.payment` (2 varian) | ✅ ya | ✅ **YA, 2 section terpisah muncul** |
+
+**Root cause temuan baru:** BUKAN hijack lagi (field-level scoring sudah benar, dikonfirmasi langsung) — `become_model_info`'s jawaban "full" (canned, sudah lama begitu, bukan hasil sesi ini) merangkum jadwal/program/foto sebagai poin bernomor di dalam teksnya sendiri. `response_orchestrator.py`'s deduplikasi (logic dilindungi guardrail sejak Tahap 1, TIDAK disentuh) mendeteksi overlap konten ini dan membuang salah satu section — akibatnya jawaban akhir cuma 1 topik meski keduanya sudah benar secara individual. Kasus `payment` tidak kena masalah ini karena kontennya tidak overlap signifikan dengan jawaban `pricing_info`.
+
+**Dicatat sebagai item #26 baru** (lihat backlog) — audit terpisah sedang berjalan, TIDAK ada perubahan kode ke `response_orchestrator.py`.
+
+**Status akhir item #21: field-level scoring FULLY FIXED (8/8 kasus, dikonfirmasi field-level + single-topic via `/chat` asli + regression suite 94/94).** Tapi end-user-visible experience untuk 3/8 kasus (become_model_info + schedule/programs/photo) MASIH cuma tampilkan 1 topik di jawaban gabungan akhir, karena isu TERPISAH (dedup orchestrator, item #26) yang baru terlihat SETELAH hijack-nya hilang. Item #21 (scope: `_score_field()`/`select_knowledge_answer()`) ditutup sebagai selesai; item #26 (scope: `response_orchestrator.py`) dibuka sebagai lanjutan.
 
 ---
 
@@ -430,14 +462,15 @@ Kalau suatu saat jumlah "BERUBAH" terhadap baseline TERBARU **lebih dari 0**, at
 18. **Multi-intent kehilangan 1 bagian jawaban meski deteksi BENAR — root cause DIKOREKSI, sebagian FIXED.** Diagnosis awal (bug di `response_orchestrator.py`) TERBUKTI SALAH setelah investigasi mendalam (dibuktikan lewat pemanggilan langsung `_answer_for_intent()` per-intent, bukan asumsi) — root cause SEBENARNYA di `modules/knowledge_retriever.py:_score_field()`: fallback matching order-independent (`all(t in q.split() for t in k.split())`) membuat keyword `redirect_intent` (multi-kata) di field TERTENTU salah-tembak kalimat gabungan 2-topik, membajak jawaban satu intent jadi konten intent lain SEBELUM orchestrator sempat melihatnya. Orchestrator sendiri (dedup/priority/sintesis) terbukti bekerja BENAR sesuai desain.
     - **Sub-kasus "syarat+biaya"** (`registration_requirements.payment` field, keyword `"biaya syarat"`) — **FIXED PENUH**, commit `e8d0e2d` (`"biaya syarat"` → `"biaya sebagai syarat"`).
     - **Sub-kasus "jadwal+lokasi"** (`schedule_info.location_only` field, keyword `"di mana jadwal"`) — **FIXED PENUH**, commit `cdbfc9d` (Bagian 9, item #21 Opsi 3). Fix algoritma (bukan tambal keyword lagi) menutup SEMUA varian yang sebelumnya bocor (termasuk varian "dimana" digabung 1 kata) — dikonfirmasi 4/4 kalimat uji sekarang field=0.000, general menang. Known limitation ini RESOLVED, bukan lagi terbuka.
-    - **Sub-kasus `registration_requirements.payment`** (2 keyword sisa `"bayar registrasi"`/`"pembayaran registrasi"`, keyword ke-3 `"biaya sebagai syarat"` sudah fixed via `e8d0e2d`) — **MASIH TERBUKA**. Sempat diasumsikan fix Opsi 3 (`cdbfc9d`) akan menutup ini sekaligus, TERBUKTI SALAH — exploit-nya bukan token-scatter (yang ditutup fix itu) tapi literal-adjacent-phrase (lihat item #25).
+    - **Sub-kasus `registration_requirements.payment`** (2 keyword sisa `"bayar registrasi"`/`"pembayaran registrasi"`, keyword ke-3 `"biaya sebagai syarat"` sudah fixed via `e8d0e2d`) — **FIXED PENUH**, commit `5c4cf13` (Opsi 1). Sempat diasumsikan fix Opsi 3 (`cdbfc9d`) akan menutup ini sekaligus, TERBUKTI SALAH saat itu (exploit-nya literal-adjacent-phrase, bukan token-scatter) — baru benar-benar tertutup setelah Opsi 1 diterapkan. Field-level DAN jawaban gabungan akhir sudah dikonfirmasi benar (2 section terpisah muncul: Syarat Pendaftaran + Biaya & Promo).
 19. **Multi-intent gagal terdeteksi untuk kombinasi baru** — "program+owner" dan "daftar+program" tidak terdeteksi sebagai multi-intent sama sekali (`is_homepage_info_query()`/`is_program_query()` gagal match di kalimat gabungan). Beda dari #18: ini gap di level detector (app.py) untuk PASANGAN intent yang BELUM dicoba, bukan field-scoring hijack. Ditemukan Bagian 5B, pola serupa Grup D tapi kombinasi intent berbeda. Belum diperbaiki.
 20. **NB class `registration_info` tidak punya handler konten** — sering diklasifikasi dengan confidence TINGGI (0.6-0.97, termasuk untuk pertanyaan tak relevan seperti "1+1 berapa?") tapi selalu fallback "informasi belum tersedia" — kontradiktif dengan confidence tinggi yang ditampilkan ke user. Ditemukan Bagian 5B. Menyentuh klasifikasi NB (dilindungi) — perlu keputusan: kasih `registration_info` konten nyata, atau investigasi kenapa NB sering salah prediksi ke kelas ini.
-21. **SEBAGIAN FIXED, commit `cdbfc9d` (Bagian 9).** Audit sistemik menyeluruh terhadap SEMUA 41 field (bukan 31 — koreksi hitungan dari audit awal) di 10 intent menemukan 8 field rentan cross-topic hijack + 1 field rentan same-intent mis-selection (6 dari 8 BARU ditemukan, semuanya di `become_model_info.*`). Opsi 3 dipilih dan diterapkan (`_score_field()` wajib exact-substring untuk keyword ≥2 kata, hapus fallback token-scatter) — **0 regresi ke 41 field genuine + regression suite 94/94 SAMA**, TAPI cuma menutup 3 dari 8 kasus hijack (`schedule_info.location_only` penuh, `become_model_info.requirements`+`.pricing`). **5 kasus sisa MASIH TERBUKA** karena exploit-nya pola BERBEDA (literal-adjacent-phrase, bukan token-scatter) — lihat item #25 untuk audit kelayakan solusi lanjutan (Opsi 1).
+21. **FIXED (field-level scoring, 8/8), commit `cdbfc9d` + `5c4cf13` (Bagian 9).** Audit sistemik menyeluruh terhadap SEMUA 41 field (bukan 31 — koreksi hitungan dari audit awal) di 10 intent menemukan 8 field rentan cross-topic hijack + 1 field rentan same-intent mis-selection (6 dari 8 BARU ditemukan, semuanya di `become_model_info.*`). Dua fix diterapkan berurutan: Opsi 3 (`cdbfc9d`, `_score_field()` wajib exact-substring untuk keyword ≥2 kata) menutup 3/8; Opsi 1 (`5c4cf13`, `suppress_redirect_fields` flag di jalur multi-intent) menutup 5/8 sisanya. **Total 8/8 kasus hijack tertutup di level `_score_field()`/`select_knowledge_answer()`**, dikonfirmasi via `_answer_for_intent()` langsung + `/chat` asli untuk jalur single-topic (0 dampak) + regression suite 94/94 SAMA di kedua fix. **CATATAN PENTING:** ini menutup item #21 SESUAI SCOPE-nya (field-level scoring). Tapi untuk 3 dari 8 kasus (`become_model_info` + `schedule_info`/`programs_info`/`photo_upload`), JAWABAN GABUNGAN AKHIR (bukan per-topik) masih cuma tampilkan 1 topik karena isu TERPISAH di `response_orchestrator.py` (dedup) — lihat item #26.
 
 ### Backlog dari Bagian 9 (item #21 lanjutan, sesi ini)
 
-25. **5 kasus hijack `_score_field()` yang TIDAK tertutup fix Opsi 3 (`cdbfc9d`)** — `become_model_info.steps`/`.programs`/`.schedule`/`.photo` (redirect ke `registration_steps`/`programs_info`/`schedule_info`/`photo_upload`) dan `registration_requirements.payment` (2 keyword sisa). Root cause BEDA dari yang sudah ditutup: bukan token tersebar (order-independent), tapi keyword redirect field-nya muncul sebagai **frasa berdampingan LITERAL** di klausa topik lain yang genuinely digabung user (mis. `"cara daftar"` di `become_model_info.steps` = persis cara `registration_steps` biasa ditanyakan sendiri). `k in q` (substring, sengaja tidak disentuh Opsi 3 karena wajib untuk query single-topic genuine) tetap match. Audit kelayakan Opsi 1 (`_score_field()`/caller-nya sadar `detect_all_topic_intents()` mengembalikan ≥2 topik, redirect field otomatis kalah) sedang berjalan per keputusan sesi ini — belum dieksekusi, menunggu approval rencana konkret.
+25. ~~5 kasus hijack `_score_field()` yang tidak tertutup fix Opsi 3~~ — **FIXED, commit `5c4cf13` (Opsi 1).** Lihat Bagian 9 untuk detail lengkap.
+26. **BARU — jawaban gabungan akhir (`handle_multi_intent()`) untuk 3 kombinasi `become_model_info` masih cuma tampilkan 1 topik, meski field-level sudah benar (item #21 fixed).** `become_model_info` + `schedule_info`/`programs_info`/`photo_upload` — `response_orchestrator.py`'s deduplikasi (logic dilindungi guardrail, TIDAK disentuh) membuang salah satu section karena jawaban "full" canned `become_model_info` sudah merangkum jadwal/program/foto sebagai poin di dalam teksnya sendiri, dianggap overlap/duplikat dengan jawaban topik satunya. `become_model_info` + `registration_requirements.payment` TIDAK kena masalah ini (kontennya tidak overlap). Audit root cause + opsi perbaikan sedang berjalan (Opsi X: pangkas konten `become_model_info.full` biar tidak merinci ulang, TIDAK sentuh orchestrator; Opsi Y: longgarkan logic dedup, SENTUH file guardrail) — belum dieksekusi, menunggu hasil audit + keputusan.
 
 ### Backlog dari Bagian 8 (Admin Panel Laravel, sesi ini)
 
@@ -454,6 +487,7 @@ Kalau suatu saat jumlah "BERUBAH" terhadap baseline TERBARU **lebih dari 0**, at
 ## 6. Daftar commit git lengkap
 
 ```
+5c4cf13 fix: item #21 part 2 - suppress redirect_intent fields in multi-intent path (Opsi 1), closes remaining 5 hijack cases (become_model_info x4, registration_requirements.payment)
 cdbfc9d fix: item #21 part 1 - require exact-phrase match for multi-word keywords (Opsi 3), closes location_only + 2 become_model_info hijack cases, 0 regression to 41 genuine fields
 c34b608 docs: document Bagian 8 (Admin Panel: security fix, Activity Report rebuild, CSS cleanup)
 df6cdd2 fix(admin): repair dead Tailwind v3-style classes on admin chatbot pages; remove orphaned artifacts
