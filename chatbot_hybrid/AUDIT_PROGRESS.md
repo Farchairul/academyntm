@@ -310,6 +310,59 @@ Baseline baru `regression_baseline_post_bagianA_bagianC_fix.json` (commit `26434
 
 ---
 
+## Bagian 9 (sesi ini) — Item #21: audit sistemik `_score_field()` + fix Opsi 3 (SEBAGIAN)
+
+**Catatan penting:** audit lengkap item #21 awalnya cuma disampaikan sebagai laporan chat (tidak ditulis ke file ini saat itu). Bagian ini mengonsolidasikan audit tersebut PLUS hasil eksekusi fix, jadi satu-satunya sumber tercatat untuk seluruh item #21.
+
+### Audit (read-only, sebelum eksekusi apa pun)
+
+Scan MENYELURUH seluruh **41 field** (bukan 31 seperti perkiraan awal — `programs_info` sendiri punya 9 sub-field) di 10 intent yang punya `knowledge_fields` (`schedule_info`, `registration_requirements`, `registration_steps`, `become_model_info`, `contact_admin`, `programs_info`, `about_academy`, `location_info`, `photo_upload`, `homepage_info`), pakai `_score_field()`/`select_knowledge_answer()` ASLI (import langsung, bukan reimplementasi) terhadap `academy_enhanced.json` ASLI.
+
+**8 field terbukti RENTAN (skor field mengalahkan skor general/full pada kalimat gabungan, padahal kalah sendirian):**
+1. `schedule_info.location_only` → redirect `location_info` (known limitation lama, item #18)
+2. `registration_requirements.payment` → redirect `pricing_sensitive` (2 dari 3 keyword-nya belum tertutup fix lama)
+3. `become_model_info.requirements` → redirect `registration_requirements` (**baru ditemukan**)
+4. `become_model_info.steps` → redirect `registration_steps` (**baru ditemukan**)
+5. `become_model_info.programs` → redirect `programs_info` (**baru ditemukan**)
+6. `become_model_info.schedule` → redirect `schedule_info` (**baru ditemukan**)
+7. `become_model_info.photo` → redirect `photo_upload` (**baru ditemukan**)
+8. `become_model_info.pricing` → redirect `pricing_sensitive` (**baru ditemukan**)
+
+Plus 1 field kategori RENDAH (same-intent, salah sub-field bukan salah topik): `registration_requirements.photos` (keyword 1-kata "foto" ke-trigger kalimat gabungan dengan topik `photo_upload`).
+
+**Klasifikasi:** SEMUA 8 field kategori TINGGI diklasifikasikan (b) — tidak bisa ditambal andal dengan keyword saja, karena kata kunci redirect-nya SELALU gabungan (kata generik topik `become_model_info` sendiri) + (kata generik topik target redirect) — narrowing keyword cuma menggeser masalah (whack-a-mole, sudah terbukti sebelumnya di item #18).
+
+**3 opsi struktural dibandingkan** (Opsi 1: `_score_field()` sadar multi-intent via `detect_all_topic_intents()`; Opsi 2: per-fragmen routing sebelum scoring; Opsi 3: wajibkan kedekatan frasa untuk keyword ≥2 kata, hapus fallback token-scatter) — tanpa rekomendasi, murni perbandingan kompleksitas/risiko/effort.
+
+### Eksekusi — Opsi 3 dipilih, commit `cdbfc9d`
+
+**Fix:** `modules/knowledge_retriever.py:182` — untuk keyword ≥2 kata, HANYA match lewat exact-substring (`k in q`); fallback `all(t in q.split()...)` (tidak peduli urutan/jarak kata) dihapus KHUSUS untuk keyword ≥2 kata. Keyword 1-kata TIDAK berubah sama sekali (secara matematis kondisinya identik dengan sebelum fix untuk kasus itu).
+
+**Verifikasi 41 field (tabel lengkap, bukan sampling):** SEMUA 41 field diuji dengan kalimat genuine masing-masing sebelum vs sesudah fix — **0 regresi**. Beberapa field skornya turun (keyword sekunder yang tadinya cocok lewat scatter kini tidak) tapi field itu tetap MENANG (skor >0 dan tetap di atas sibling-nya) — tidak ada perubahan jawaban aktual.
+
+**Verifikasi 8 field rentan — HASIL CAMPURAN, PENTING:**
+
+| Field | Status setelah fix |
+|---|---|
+| `schedule_info.location_only` | ✅ **TERTUTUP PENUH** — 4/4 varian kalimat yang tadinya hijack (termasuk varian "dimana" digabung 1 kata) sekarang field=0.000, general menang |
+| `become_model_info.requirements` | ✅ **TERTUTUP** |
+| `become_model_info.pricing` | ✅ **TERTUTUP** |
+| `become_model_info.steps` | ❌ **MASIH HIJACK** — skor field TIDAK berubah sebelum/sesudah |
+| `become_model_info.programs` | ❌ **MASIH HIJACK** |
+| `become_model_info.schedule` | ❌ **MASIH HIJACK** |
+| `become_model_info.photo` | ❌ **MASIH HIJACK** |
+| `registration_requirements.payment` (2 keyword sisa) | ❌ **MASIH HIJACK — belum tertutup, berbeda dari asumsi awal** |
+
+**Root cause kenapa 5 dari 8 TIDAK tertutup:** fix Opsi 3 cuma menghapus jalur "token tersebar TIDAK berdekatan". 5 kasus yang gagal ternyata exploit-nya BUKAN token tersebar — keyword redirect field-nya (mis. `"cara daftar"` di `become_model_info.steps`) muncul sebagai **frasa berdekatan LITERAL** di dalam klausa topik lain yang genuinely digabung user (mis. "...dan bagaimana **CARA DAFTAR** di academy" — "cara daftar" memang berdampingan, bukan tersebar). Kondisi `k in q` (substring, sengaja TIDAK disentuh karena wajib untuk query single-topic genuine) otomatis tetap match. Ini pola yang BERBEDA dari yang ditutup fix ini, meski akar masalahnya related (keyword redirect field terlalu generik/tumpang tindih dengan cara topik targetnya sendiri biasa ditanyakan).
+
+`registration_requirements.photos` (kategori RENDAH) — juga **masih salah sub-jawaban** (keyword 1-kata, tidak tersentuh fix Opsi 3 by design).
+
+**Regression suite:** 94/94 SAMA, 0 BERUBAH terhadap `regression_baseline_post_bagianA_bagianC_fix.json`.
+
+**Status akhir item #21: SEBAGIAN SELESAI.** `location_only` (known limitation lama) TERTUTUP PENUH. 2 dari 6 field `become_model_info` baru TERTUTUP. `registration_requirements.payment` (celah lama lainnya) **MASIH TERBUKA** meski awalnya diasumsikan fix ini akan menutupnya sekaligus — asumsi itu terbukti salah. 5 kasus sisa butuh pendekatan tambahan (Opsi 1 audit kelayakan sedang berjalan, lihat backlog item #25).
+
+---
+
 ## 4. Regression Suite
 
 **File:** `chatbot_hybrid/regression_suite.py` (pertama kali commit `f9d5235`, mode `--ignore-wrapper` ditambahkan di `c44ef74`, mode `--tolerate-variant-tie` + `compare_tolerant_variants()` ditambahkan di `56563c1`).
@@ -376,10 +429,15 @@ Kalau suatu saat jumlah "BERUBAH" terhadap baseline TERBARU **lebih dari 0**, at
 17. ~~Filter "belum tersedia" tidak dikenali sebagai unavailable-filter~~ — **FIXED Bagian 6, commit `909c88e`.**
 18. **Multi-intent kehilangan 1 bagian jawaban meski deteksi BENAR — root cause DIKOREKSI, sebagian FIXED.** Diagnosis awal (bug di `response_orchestrator.py`) TERBUKTI SALAH setelah investigasi mendalam (dibuktikan lewat pemanggilan langsung `_answer_for_intent()` per-intent, bukan asumsi) — root cause SEBENARNYA di `modules/knowledge_retriever.py:_score_field()`: fallback matching order-independent (`all(t in q.split() for t in k.split())`) membuat keyword `redirect_intent` (multi-kata) di field TERTENTU salah-tembak kalimat gabungan 2-topik, membajak jawaban satu intent jadi konten intent lain SEBELUM orchestrator sempat melihatnya. Orchestrator sendiri (dedup/priority/sintesis) terbukti bekerja BENAR sesuai desain.
     - **Sub-kasus "syarat+biaya"** (`registration_requirements.payment` field, keyword `"biaya syarat"`) — **FIXED PENUH**, commit `e8d0e2d` (`"biaya syarat"` → `"biaya sebagai syarat"`).
-    - **Sub-kasus "jadwal+lokasi"** (`schedule_info.location_only` field, keyword `"di mana jadwal"`) — **FIXED SEBAGIAN**, commit `77a2b2a`. Instance keyword itu sudah dihapus, TAPI ditemukan instance BARU: keyword `"lokasi kelas"` (dipertahankan di field yang sama, terbukti aman terhadap query mentah) TERNYATA JUGA rentan lewat teks HASIL reference resolution (`"lokasinya"` → `"lokasi academy"`, menambahkan token "lokasi" yang sebelumnya tidak ada). "Jadwal kelas kapan dan di mana lokasinya?" MASIH cuma tampilkan bagian lokasi, bagian jadwal hilang. **KEPUTUSAN (Bagian 7): DITUTUP sebagai known limitation, TIDAK ditambal lagi dengan pola keyword-removal yang sama** (terbukti whack-a-mole). Eskalasi ke perbaikan sistemik (item #21) di sesi audit terpisah.
+    - **Sub-kasus "jadwal+lokasi"** (`schedule_info.location_only` field, keyword `"di mana jadwal"`) — **FIXED PENUH**, commit `cdbfc9d` (Bagian 9, item #21 Opsi 3). Fix algoritma (bukan tambal keyword lagi) menutup SEMUA varian yang sebelumnya bocor (termasuk varian "dimana" digabung 1 kata) — dikonfirmasi 4/4 kalimat uji sekarang field=0.000, general menang. Known limitation ini RESOLVED, bukan lagi terbuka.
+    - **Sub-kasus `registration_requirements.payment`** (2 keyword sisa `"bayar registrasi"`/`"pembayaran registrasi"`, keyword ke-3 `"biaya sebagai syarat"` sudah fixed via `e8d0e2d`) — **MASIH TERBUKA**. Sempat diasumsikan fix Opsi 3 (`cdbfc9d`) akan menutup ini sekaligus, TERBUKTI SALAH — exploit-nya bukan token-scatter (yang ditutup fix itu) tapi literal-adjacent-phrase (lihat item #25).
 19. **Multi-intent gagal terdeteksi untuk kombinasi baru** — "program+owner" dan "daftar+program" tidak terdeteksi sebagai multi-intent sama sekali (`is_homepage_info_query()`/`is_program_query()` gagal match di kalimat gabungan). Beda dari #18: ini gap di level detector (app.py) untuk PASANGAN intent yang BELUM dicoba, bukan field-scoring hijack. Ditemukan Bagian 5B, pola serupa Grup D tapi kombinasi intent berbeda. Belum diperbaiki.
 20. **NB class `registration_info` tidak punya handler konten** — sering diklasifikasi dengan confidence TINGGI (0.6-0.97, termasuk untuk pertanyaan tak relevan seperti "1+1 berapa?") tapi selalu fallback "informasi belum tersedia" — kontradiktif dengan confidence tinggi yang ditampilkan ke user. Ditemukan Bagian 5B. Menyentuh klasifikasi NB (dilindungi) — perlu keputusan: kasih `registration_info` konten nyata, atau investigasi kenapa NB sering salah prediksi ke kelas ini.
-21. **DITUNDA per keputusan eksplisit user (item #18, sesi ini): perbaikan sistemik `_score_field()` (Opsi 1) atau per-fragment answer routing (Opsi 3).** Root cause item #18 adalah pola UMUM (order-independent token matching di `modules/knowledge_retriever.py:_score_field()`), bukan spesifik ke 2 field yang sudah ditambal. Opsi 2 (tambal keyword per-field, sudah dijalankan untuk 2 field) TERBUKTI whack-a-mole — bisa saja ada field `redirect_intent` LAIN yang belum ketahuan bermasalah, cuma belum ketemu kombinasi query yang memicunya (persis seperti "lokasi kelas" yang baru ketahuan di item #18 setelah "di mana jadwal" ditambal). Opsi 1 (ubah algoritma `_score_field()` supaya butuh kedekatan frasa, bukan cuma semua token ada di mana saja) butuh audit seluas BUG-5 (scan SEMUA field, cek regresi) karena fungsi ini dipakai di seluruh knowledge base. Opsi 3 (per-intent answer pakai fragmen kalimat spesifik, bukan kalimat penuh, di `handle_multi_intent()`/`detect_all_topic_intents()`) scope lebih kecil (cuma jalur multi-intent) tapi butuh restrukturisasi return value. **Perlu sesi terpisah dengan rencana matang untuk salah satu opsi ini. INI ITEM PRIORITAS TERTINGGI YANG MASIH TERBUKA — belum tersentuh sama sekali di Bagian 8 (Admin Panel), karena Bagian 8 scope-nya Laravel bukan Python.**
+21. **SEBAGIAN FIXED, commit `cdbfc9d` (Bagian 9).** Audit sistemik menyeluruh terhadap SEMUA 41 field (bukan 31 — koreksi hitungan dari audit awal) di 10 intent menemukan 8 field rentan cross-topic hijack + 1 field rentan same-intent mis-selection (6 dari 8 BARU ditemukan, semuanya di `become_model_info.*`). Opsi 3 dipilih dan diterapkan (`_score_field()` wajib exact-substring untuk keyword ≥2 kata, hapus fallback token-scatter) — **0 regresi ke 41 field genuine + regression suite 94/94 SAMA**, TAPI cuma menutup 3 dari 8 kasus hijack (`schedule_info.location_only` penuh, `become_model_info.requirements`+`.pricing`). **5 kasus sisa MASIH TERBUKA** karena exploit-nya pola BERBEDA (literal-adjacent-phrase, bukan token-scatter) — lihat item #25 untuk audit kelayakan solusi lanjutan (Opsi 1).
+
+### Backlog dari Bagian 9 (item #21 lanjutan, sesi ini)
+
+25. **5 kasus hijack `_score_field()` yang TIDAK tertutup fix Opsi 3 (`cdbfc9d`)** — `become_model_info.steps`/`.programs`/`.schedule`/`.photo` (redirect ke `registration_steps`/`programs_info`/`schedule_info`/`photo_upload`) dan `registration_requirements.payment` (2 keyword sisa). Root cause BEDA dari yang sudah ditutup: bukan token tersebar (order-independent), tapi keyword redirect field-nya muncul sebagai **frasa berdampingan LITERAL** di klausa topik lain yang genuinely digabung user (mis. `"cara daftar"` di `become_model_info.steps` = persis cara `registration_steps` biasa ditanyakan sendiri). `k in q` (substring, sengaja tidak disentuh Opsi 3 karena wajib untuk query single-topic genuine) tetap match. Audit kelayakan Opsi 1 (`_score_field()`/caller-nya sadar `detect_all_topic_intents()` mengembalikan ≥2 topik, redirect field otomatis kalah) sedang berjalan per keputusan sesi ini — belum dieksekusi, menunggu approval rencana konkret.
 
 ### Backlog dari Bagian 8 (Admin Panel Laravel, sesi ini)
 
@@ -396,6 +454,8 @@ Kalau suatu saat jumlah "BERUBAH" terhadap baseline TERBARU **lebih dari 0**, at
 ## 6. Daftar commit git lengkap
 
 ```
+cdbfc9d fix: item #21 part 1 - require exact-phrase match for multi-word keywords (Opsi 3), closes location_only + 2 become_model_info hijack cases, 0 regression to 41 genuine fields
+c34b608 docs: document Bagian 8 (Admin Panel: security fix, Activity Report rebuild, CSS cleanup)
 df6cdd2 fix(admin): repair dead Tailwind v3-style classes on admin chatbot pages; remove orphaned artifacts
 519a7be feat(admin): rebuild Activity Report with real data, filters, export, and detail view; remove static Chat Logs mockup
 beab450 fix(security): require auth middleware for /chatbot/train route
