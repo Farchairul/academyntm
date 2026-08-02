@@ -213,14 +213,14 @@ Kalau suatu saat jumlah "BERUBAH" terhadap baseline TERBARU **lebih dari 0**, at
 8. **`technical`/`join_registration_info` stale di `label_mapping.json`** — **WON'T FIX**, dampak nol (file ini terbukti hanya dibaca 1 endpoint informasional `/intents`, tidak pernah memengaruhi routing).
 9. **Tahap 6 — refactor `chat()` jadi modular** — **BELUM DIKERJAKAN SAMA SEKALI**. `chat()` saat ini adalah satu fungsi raksasa (~1000+ baris) dengan banyak layer sekuensial dan (dikonfirmasi Tahap 2) setidaknya 1 blok kode duplikat/tidak terjangkau (Layer "2.1-2.3" di app.py yang secara struktural tidak pernah dieksekusi karena Layer 4 sudah `return` duluan untuk kondisi identik — belum pernah dihapus). Murni maintainability, DITUNDA karena risiko tinggi (menyentuh struktur inti routing) — perlu sesi terpisah dengan rencana matang.
 10. **Bagian 1 sesi ini**: tidak ditemukan bug baru (stale process, sudah confirmed resolved dengan sendirinya) — tidak ada item baru untuk ditambahkan di sini.
-11. **Bagian 2 sesi ini**: root cause "layer cache terpisah" ternyata random tie-break starvation di `select_best_variant()` — **SUDAH DIPERBAIKI**, lihat §3 Bagian 2 dan commit `cab631a`/`56563c1`/`2563da0`. Tidak ada item terbuka baru dari investigasi ini sendiri.
-12. **Logging debug sementara BELUM dihapus** — `storage/logs/debug_chat_realtime.log` dan 2 blok `file_put_contents()` di `app/Http/Controllers/ChatbotController.php::chat()` (awal fungsi + sebelum `return` sukses) dipasang untuk trace investigasi Bagian 2, masih aktif di kode saat ini. Perlu dibersihkan (hapus 2 blok logging + file log) di sesi berikutnya kalau tidak dibutuhkan lagi.
+11. **Bagian 2 sesi ini**: root cause "layer cache terpisah" ternyata random tie-break starvation di `select_best_variant()` — **SUDAH DIPERBAIKI**, lihat §3 Bagian 2 dan commit `cab631a`/`56563c1`/`2563da0`. Logging debug sementara yang dipasang untuk investigasi ini juga **sudah dibersihkan** (commit `30b5739`) setelah root cause terbukti dan diperbaiki. Tidak ada item terbuka dari investigasi ini.
 
 ---
 
 ## 6. Daftar commit git lengkap
 
 ```
+30b5739 chore: remove temporary debug logging from ChatbotController
 2563da0 test: add regression baseline snapshot post-variant-tie-fix
 56563c1 test: add --tolerate-variant-tie mode to regression suite
 cab631a fix: random tie-break for select_best_variant() to prevent permanent variant starvation
