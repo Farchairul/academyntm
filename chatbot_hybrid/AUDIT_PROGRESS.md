@@ -150,8 +150,16 @@ Field lain yang general/multi-varian (`programs_info`, `registration_steps`, `co
 
 **Efek samping ke regression suite** (lihat §4 untuk detail) — konten yang sekarang genuinely random per-run untuk 4 field ini butuh mode perbandingan baru (`--tolerate-variant-tie`) supaya tidak jadi false-positive "BERUBAH", tanpa menutupi bug asli (diverifikasi negatif: reply yang disabotase 1 karakter tetap terdeteksi BERUBAH).
 
-**Catatan penutup — belum dibereskan, perlu keputusan user:**
-- `storage/logs/debug_chat_realtime.log` dan 2 blok logging sementara di `ChatbotController::chat()` (Laravel) **masih ada di kode**, sengaja belum dihapus karena investigasi ini baru selesai di sesi yang sama. Perlu dibersihkan di sesi berikutnya (atau sekarang, kalau diminta).
+Logging sementara yang dipasang untuk pembuktian di atas sudah dibersihkan (commit `30b5739`) setelah root cause terbukti dan diperbaiki — lihat §5 item 11.
+
+### Bagian 3 (sesi ini) — stale process TERULANG (kedua kalinya) + fix permanen: Flask auto-reload
+Setelah fix Bagian 2 (`cab631a`) di-commit, user test manual 8x berturut-turut lewat UI dan SELALU dapat variant yang sama persis — padahal seharusnya random. Peluang itu terjadi genuinely random (~0.015%) sangat kecil, jadi dicurigai fix belum aktif di proses yang melayani trafik.
+
+- **Hasil**: PERSIS pola Bagian 1 terulang, tapi kali ini BENAR TERJADI. Proses Flask yang sedang jalan (PID 9588) start jam `17:52:43` — **~47 menit SEBELUM** commit `cab631a` (`18:39:25`). Flask dev server (`app.run(debug=False)`, tanpa reloader) meng-import modul sekali saat start dan tidak pernah baca ulang file yang berubah di disk sesudahnya.
+- **Bukti**: 10x HTTP langsung ke proses lama (PID 9588) untuk "Ceritakan tentang Academy Next Top Model" → **10/10 identik** (varian terpendek, perilaku PRA-fix). Setelah proses di-restart (PID baru `28764`, start setelah `cab631a`) → 10x run baru → **3 varian semua muncul** (2x/5x/3x), dan 3x lewat jalur browser→Laravel→Flask juga bervariasi. Fix terbukti benar; masalahnya murni proses basi, bukan bug di kode maupun di Laravel/gunicorn/multi-worker (dikonfirmasi cuma 1 proses `python.exe`, Flask dev server polos tanpa gunicorn).
+- **Fix permanen — commit `32e5c55`**: `app.run(host="0.0.0.0", port=5000, debug=False, use_reloader=True)` — host/port TIDAK berubah. `debug` tetap `False` (debugger interaktif Werkzeug tidak diaktifkan, cuma auto-restart saat file berubah). Diverifikasi: edit trivial (tambah 1 baris komentar kosong) memicu log `Restarting with watchdog (windowsapi)` — Werkzeug otomatis pakai reloader watchdog (package `watchdog` sudah terpasang di environment ini), BUKAN `Restarting with stat` seperti reloader fallback default; keduanya sama-sama valid, watchdog lebih efisien. Revert edit trivial juga memicu restart sekali lagi (dikonfirmasi log).
+- **Efek samping yang perlu diketahui**: dengan reloader aktif, akan selalu ada **2 proses `python.exe`** saat Flask jalan (1 proses watcher/monitor + 1 proses worker yang benar-benar bind ke port 5000) — ini NORMAL, bukan tanda ada 2 server konflik. Kalau mengecek "berapa proses python yang jalan" di masa depan, jangan kaget lihat 2.
+- **Dampak ke depan**: sejak fix ini, edit ke `app.py`/`modules/*.py`/apa pun yang di-import Flask akan otomatis ter-reload dalam beberapa detik — restart manual biasanya TIDAK perlu lagi. Kalau reloader gagal mendeteksi perubahan tertentu (jarang, tapi bisa terjadi untuk file yang di luar working directory watch-nya Werkzeug), restart manual seperti biasa tetap jadi fallback.
 
 ---
 
@@ -214,12 +222,14 @@ Kalau suatu saat jumlah "BERUBAH" terhadap baseline TERBARU **lebih dari 0**, at
 9. **Tahap 6 — refactor `chat()` jadi modular** — **BELUM DIKERJAKAN SAMA SEKALI**. `chat()` saat ini adalah satu fungsi raksasa (~1000+ baris) dengan banyak layer sekuensial dan (dikonfirmasi Tahap 2) setidaknya 1 blok kode duplikat/tidak terjangkau (Layer "2.1-2.3" di app.py yang secara struktural tidak pernah dieksekusi karena Layer 4 sudah `return` duluan untuk kondisi identik — belum pernah dihapus). Murni maintainability, DITUNDA karena risiko tinggi (menyentuh struktur inti routing) — perlu sesi terpisah dengan rencana matang.
 10. **Bagian 1 sesi ini**: tidak ditemukan bug baru (stale process, sudah confirmed resolved dengan sendirinya) — tidak ada item baru untuk ditambahkan di sini.
 11. **Bagian 2 sesi ini**: root cause "layer cache terpisah" ternyata random tie-break starvation di `select_best_variant()` — **SUDAH DIPERBAIKI**, lihat §3 Bagian 2 dan commit `cab631a`/`56563c1`/`2563da0`. Logging debug sementara yang dipasang untuk investigasi ini juga **sudah dibersihkan** (commit `30b5739`) setelah root cause terbukti dan diperbaiki. Tidak ada item terbuka dari investigasi ini.
+12. **Bagian 3 sesi ini**: stale process Flask terulang (kedua kalinya) setelah fix Bagian 2 di-commit — proses lama belum sempat restart. **SUDAH DIPERBAIKI PERMANEN**: Flask sekarang jalan dengan `use_reloader=True` (commit `32e5c55`, host/port tetap `0.0.0.0:5000`), jadi kelas masalah ini seharusnya tidak terulang lagi ke depannya. Lihat §3 Bagian 3 untuk detail pembuktian.
 
 ---
 
 ## 6. Daftar commit git lengkap
 
 ```
+32e5c55 chore: enable Flask auto-reload for development to prevent stale process issues
 30b5739 chore: remove temporary debug logging from ChatbotController
 2563da0 test: add regression baseline snapshot post-variant-tie-fix
 56563c1 test: add --tolerate-variant-tie mode to regression suite
