@@ -389,9 +389,26 @@ Plus 1 field kategori RENDAH (same-intent, salah sub-field bukan salah topik): `
 
 **Root cause temuan baru:** BUKAN hijack lagi (field-level scoring sudah benar, dikonfirmasi langsung) — `become_model_info`'s jawaban "full" (canned, sudah lama begitu, bukan hasil sesi ini) merangkum jadwal/program/foto sebagai poin bernomor di dalam teksnya sendiri. `response_orchestrator.py`'s deduplikasi (logic dilindungi guardrail sejak Tahap 1, TIDAK disentuh) mendeteksi overlap konten ini dan membuang salah satu section — akibatnya jawaban akhir cuma 1 topik meski keduanya sudah benar secara individual. Kasus `payment` tidak kena masalah ini karena kontennya tidak overlap signifikan dengan jawaban `pricing_info`.
 
-**Dicatat sebagai item #26 baru** (lihat backlog) — audit terpisah sedang berjalan, TIDAK ada perubahan kode ke `response_orchestrator.py`.
+**Dicatat sebagai item #26 baru** (lihat backlog) — audit lengkap + fix sudah selesai, lihat sub-bagian di bawah.
 
-**Status akhir item #21: field-level scoring FULLY FIXED (8/8 kasus, dikonfirmasi field-level + single-topic via `/chat` asli + regression suite 94/94).** Tapi end-user-visible experience untuk 3/8 kasus (become_model_info + schedule/programs/photo) MASIH cuma tampilkan 1 topik di jawaban gabungan akhir, karena isu TERPISAH (dedup orchestrator, item #26) yang baru terlihat SETELAH hijack-nya hilang. Item #21 (scope: `_score_field()`/`select_knowledge_answer()`) ditutup sebagai selesai; item #26 (scope: `response_orchestrator.py`) dibuka sebagai lanjutan.
+**Status akhir item #21: field-level scoring FULLY FIXED (8/8 kasus, dikonfirmasi field-level + single-topic via `/chat` asli + regression suite 94/94).** Item #21 (scope: `_score_field()`/`select_knowledge_answer()`) ditutup sebagai selesai.
+
+### Item #26 — audit + fix, commit `a8f4a53`
+
+**Root cause persis:** `response_orchestrator.py`'s `DEDUP_FINGERPRINT_KEYS` (6 kategori: `location`, `schedule`, `wa_admin`, `program`, `register`, `syarat`, masing-masing daftar frasa literal) + `_compute_fingerprints()` — kalau fingerprint section BARU overlap dengan fingerprint yang sudah "diklaim" section SEBELUMNYA (urut `INTENT_PRIORITY`, angka kecil duluan), section baru itu **dibuang seluruhnya** (bukan di-trim). `become_model_info`'s variant 0 (621 karakter, list bernomor, isi pool `responses.become_model_info`) literal menyentuh **6 dari 6 kategori sekaligus** (merangkum syarat+program+jadwal+lokasi+WA+register dalam satu teks) — karena prioritasnya (70) SELALU lebih rendah dari topik lain (30-65) yang dites, variant ini SELALU kalah dan dibuang. Dikonfirmasi dengan skor fingerprint nyata untuk 3 kasus (`schedule_info` vs `become_model_info`: overlap `{schedule, location}`; `programs_info`: overlap `{program}`; `photo_upload`: overlap `{wa_admin, syarat}`).
+
+**Temuan kunci:** pool `become_model_info.full` (setelah filter `variant_filter_keywords`) punya 3 variant — variant 0 (6/6 fingerprint), variant 2 (1/6, cuma "program"), variant 3 (0/6). Variant 2 TIDAK cukup aman sendirian (dibuktikan: untuk query `programs_info`, variant 2 menang skor relevansi murni di atas variant 3 — `0.3976` vs `0.3872`, BUKAN tie — jadi kalau cuma exclude variant 0, variant 2 akan terpilih dan TETAP collide dengan section `programs_info`). Filter harus KETAT (cuma variant ber-fingerprint MINIMUM di pool yang lolos, bukan sekadar exclude 1 variant tertentu).
+
+**Fix (`modules/knowledge_retriever.py`):** `resolve_field_answer()` terima param `suppress_redirect_fields` (flag yang sama dari item #21) — kalau True, `variants` disaring ke HANYA yang fingerprint-hit-count-nya SAMA DENGAN nilai minimum di pool (generik, bukan hardcode nama variant) sebelum `select_best_variant()` dipanggil. `select_best_variant()` sendiri (tie-break random dari fix Bagian 2) **TIDAK disentuh sama sekali** — cuma daftar kandidatnya dipersempit. Konstanta `DEDUP_FINGERPRINT_KEYS` diimpor READ-ONLY dari `response_orchestrator.py` (dikonfirmasi dulu 0 risiko circular import — file itu cuma import `random`/`re`/`typing.Optional`, sudah dicek exhaustive) — **TIDAK ADA baris kode di `response_orchestrator.py` yang diubah**.
+
+**Verifikasi:**
+- Ketiga kasus yang gagal (schedule/programs/photo) diuji ulang lewat `/chat` asli — SEMUA sekarang menampilkan KEDUA section, termasuk `programs_info` yang jadi concern spesifik (variant 3 yang terpilih, bukan variant 2 yang tadinya menang skor).
+- Single-topic "gimana cara jadi model" diuji 8x lewat `/chat` asli — variant 0, 2, DAN 3 semuanya masih muncul acak (6x variant 2, 1x variant 0, 1x variant 3) — keragaman TIDAK hilang untuk jalur single-topic, karena `suppress_redirect_fields=False` di jalur itu.
+- Regression suite 94/94 SAMA, 0 BERUBAH.
+
+**Trade-off yang disadari & diterima (keputusan eksplisit user):** karena cuma ADA 1 variant 0-fingerprint di pool saat ini (variant 3), filter ketat ini membuat variant 3 jadi SATU-SATUNYA kandidat yang deterministik untuk KONTEKS MULTI-INTENT `become_model_info.full` secara spesifik — tidak ada tie-break random di situasi itu SAJA (single-topic tetap 100% random 3-arah seperti biasa). Kalau pool dapat variant baru ber-fingerprint 0 di masa depan, random otomatis aktif lagi tanpa perlu ubah kode.
+
+**Catatan untuk masa depan:** kalau ada yang menambah variant baru ke `responses.become_model_info` (atau field/intent lain yang overlap dengan topik lain), cek dulu fingerprint-nya (`_fingerprint_hit_count()`, atau langsung `_compute_fingerprints()` dari `response_orchestrator.py`) supaya tidak collide lagi dengan topik lain di jalur multi-intent — pola yang sama bisa muncul untuk field/intent LAIN yang belum diaudit sejauh ini (item #26 cuma scope ke `become_model_info.full`, belum full-scan ke semua field seperti item #21).
 
 ---
 
@@ -470,7 +487,7 @@ Kalau suatu saat jumlah "BERUBAH" terhadap baseline TERBARU **lebih dari 0**, at
 ### Backlog dari Bagian 9 (item #21 lanjutan, sesi ini)
 
 25. ~~5 kasus hijack `_score_field()` yang tidak tertutup fix Opsi 3~~ — **FIXED, commit `5c4cf13` (Opsi 1).** Lihat Bagian 9 untuk detail lengkap.
-26. **BARU — jawaban gabungan akhir (`handle_multi_intent()`) untuk 3 kombinasi `become_model_info` masih cuma tampilkan 1 topik, meski field-level sudah benar (item #21 fixed).** `become_model_info` + `schedule_info`/`programs_info`/`photo_upload` — `response_orchestrator.py`'s deduplikasi (logic dilindungi guardrail, TIDAK disentuh) membuang salah satu section karena jawaban "full" canned `become_model_info` sudah merangkum jadwal/program/foto sebagai poin di dalam teksnya sendiri, dianggap overlap/duplikat dengan jawaban topik satunya. `become_model_info` + `registration_requirements.payment` TIDAK kena masalah ini (kontennya tidak overlap). Audit root cause + opsi perbaikan sedang berjalan (Opsi X: pangkas konten `become_model_info.full` biar tidak merinci ulang, TIDAK sentuh orchestrator; Opsi Y: longgarkan logic dedup, SENTUH file guardrail) — belum dieksekusi, menunggu hasil audit + keputusan.
+26. ~~Jawaban gabungan akhir untuk 3 kombinasi `become_model_info` cuma tampilkan 1 topik~~ — **FIXED, commit `a8f4a53` (Opsi X-b).** Lihat Bagian 9 untuk detail lengkap (root cause fingerprint, fix filter variant, verifikasi). Catatan: scope fix ini baru `become_model_info.full`, belum full-scan ke field/intent lain untuk pola serupa (lihat catatan "untuk masa depan" di Bagian 9).
 
 ### Backlog dari Bagian 8 (Admin Panel Laravel, sesi ini)
 
@@ -487,6 +504,7 @@ Kalau suatu saat jumlah "BERUBAH" terhadap baseline TERBARU **lebih dari 0**, at
 ## 6. Daftar commit git lengkap
 
 ```
+a8f4a53 fix: item #26 - filter become_model_info.full to 0-fingerprint variants (var 3) in multi-intent context
 5c4cf13 fix: item #21 part 2 - suppress redirect_intent fields in multi-intent path (Opsi 1), closes remaining 5 hijack cases (become_model_info x4, registration_requirements.payment)
 cdbfc9d fix: item #21 part 1 - require exact-phrase match for multi-word keywords (Opsi 3), closes location_only + 2 become_model_info hijack cases, 0 regression to 41 genuine fields
 c34b608 docs: document Bagian 8 (Admin Panel: security fix, Activity Report rebuild, CSS cleanup)
