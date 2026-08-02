@@ -186,12 +186,63 @@ Izin eksplisit user untuk mengubah ISI TEKS (bukan logic/routing) di `data/acade
 
 ---
 
+## Bagian 5 (sesi ini) — Bug fix konten + tes spec sisa + backlog cleanup
+
+Prompt gabungan 3 bagian: Bagian A (bug nyata terkonfirmasi screenshot user), Bagian B (tes kategori spec 5-18 yang belum divalidasi), Bagian C (backlog cleanup). Pola kerja: root cause dulu → regression suite tiap perubahan → commit terpisah per item.
+
+### Bagian A — bug nyata
+
+**A1 — "nazwa" (dan nama pendek lain) salah routing — FIXED, commit `5f5cb14`.**
+Root cause: `is_model_status_query()` (`app.py`) HANYA match kalau pesan mengandung kata "model"/"status"/"bernama"/dst, atau pola literal `model <nama>`. Query bare 1-2 kata tanpa kata kunci apa pun (mis. "nazwa") tidak match apa pun → jatuh ke NB classifier (confidence ~0.13) → clarification generik. Dikonfirmasi SISTEMIK: 6 nama model asli dari DB (Nazwa, Camilla, Kyna, Sabrina, Rara, Nathania) semua gagal identik, bukan spesifik ke "nazwa".
+Fix: fungsi baru `is_bare_model_name_query()` — cek pesan ≤2 token terhadap daftar nama model **live dari DB** (bukan daftar statis/tebakan), match hanya kalau PERSIS (nama lengkap atau salah satu token nama) sama dengan model yang **sedang ada** saat ini. Reply eksplisit menyebut nama yang match ("Sepertinya Anda mencari model bernama X...") supaya kalau kebetulan salah tembak (kata umum yang kebetulan sama dengan nama model), langsung kelihatan jelas, bukan otoritatif diam-diam. Confidence dibatasi 0.85 (di bawah 0.95 untuk query eksplisit "status model X"). Diverifikasi: 0 false-positive untuk "halo"/"terima kasih"/"apa kabar"/"ok"/"oke"/"info"; query eksplisit "status model X"/"cari model X" tidak terpengaruh (tetap lewat jalur lama).
+
+**A2 — lokasi TSM Cibubur generik — TIDAK ADA BUG, tidak ada perubahan.**
+Data "GF Floor Second Atrium" SUDAH ada di kedua variant `location_info`, alias Exact QA `"apakah lokasinya di mall tsm cibubur"` sudah match persis. Diuji 9x (5x repeat + 4 variasi frasa) — semua konsisten benar dan lengkap. Kemungkinan besar screenshot user diambil saat window stale-process (lihat Bagian 1-3). Observasi kecil (bukan bug, tidak diubah): jawabannya statement, bukan konfirmasi "Ya, ..." untuk framing pertanyaan ya/tidak.
+
+**A3 — biaya/pembayaran kurang variasi — FIXED, commit `a3926ca`.**
+Root cause: 6 alias query berbeda (biaya, diskon, pembayaran, cicilan, fee model, biaya kontrak) semua map ke intent `pricing_sensitive` yang cuma punya 2 variant nyaris identik — bukan bug percabangan, memang cuma 1 pool kecil dipakai untuk semua sub-topik. Desain redirect-ke-admin (tidak expose harga) TIDAK diubah. Fix: tambah 3 variant "id" + 2 variant "en" baru, tetap redirect ke admin/WhatsApp, tidak ada angka harga di-disclose. Diverifikasi: variasi jawaban antar sub-topik sekarang nyata (5 variant berbeda muncul untuk 5 pertanyaan berbeda).
+
+**A4 — benefit/manfaat/kelebihan "2 dari 3 sama" — TIDAK ADA BUG, tidak ada perubahan.**
+Diuji 10x untuk masing-masing 3 query. Semua 100% DETERMINISTIK (bukan tie/random) dengan skor `score_query_similarity()` yang jelas beda (bukan starvation within-variant seperti bug lama): "benefit dari ikut akademi ini apa ya" menang tipis tapi jelas (0.178 vs 0.176) ke Variant 1; "apa manfaat ikut Academy Next Top Model?" menang jelas (0.47) ke Variant 1 juga (makanya 2 dari 3 kebetulan sama); "Kelebihan academy ini apa?" menang jelas (0.63) ke Variant 3 (baru, dari Bagian 4) karena frasa "academy ini" lebih match. Variant 2 tetap bisa menang untuk frasa lain ("keuntungan"/"akses"/"network"). Relevansi skor yang wajar, bukan bug.
+
+**A5 — pertanyaan ambigu, opsi terlalu sempit — STOP, butuh izin eksplisit terpisah.**
+Root cause dilacak sampai `rank_clarification_candidates()`/`_score_candidate()`/`candidate_gap` filtering (`modules/nlu_engine.py:647-694`) — bagian dari LOGIC Clarification Engine yang dilindungi guardrail. `memory.current_topic` genuinely `None` untuk sesi baru (bukan default "pendaftaran" seperti dikira — itu method lain, `resolve_reference()`), jadi grup topik yang dipakai SUDAH benar (`'default'`, 4 topik luas). Tapi jumlah opsi yang lolos filter gap (0.05) bervariasi 1-3 tergantung sebaran skor tiap query (query tanpa sinyal kata kunci apa pun cuma loloskan 1 opsi). Perbaikan genuine (mis. `_ensure_clarification_candidates()` trigger di `len(ranked) < N` bukan cuma `not ranked`, atau longgarkan `candidate_gap`) = mengubah ALGORITMA, bukan teks. `CLARIFICATION_INTROS` (bagian teks murni) sudah cukup variatif, tidak menyelesaikan keluhan inti kalau diubah sendirian. **Tidak diubah, menunggu izin eksplisit.**
+
+### Bagian B — tes kategori spec 5-18 (belum pernah divalidasi)
+
+**Catatan metodologi**: tidak ada file dokumen spec di repo — perbandingan dilakukan terhadap kebenaran faktual `academy_enhanced.json`/DB dan konsistensi perilaku, BUKAN pembanding kata-per-kata ke teks spec asli (tidak tersedia dalam konteks sesi ini).
+
+- **Kategori 5-6 (jadwal, lokasi di luar TSM Cibubur)**: OK — semua faktual benar (Sabtu 11.00-15.00, Trans Studio Mall Cibubur GF Floor Second Atrium).
+- **Kategori 7 (biaya/sensitif, di luar 5 yang di A3)**: **Temuan baru** — ada layer TERPISAH (`is_sensitive_query()`, "Layer 2 keyword detection", `app.py:3361` & duplikat di beberapa tempat lain, mis. `app.py:3535`/`4166`) dengan **1 STRING HARDCODED TUNGGAL** (bukan pool sama sekali, beda dari `pricing_sensitive` yang sudah diperbaiki A3) — dipakai untuk query biaya yang lebih umum, tidak match alias spesifik. Belum diperbaiki, butuh keputusan konten terpisah.
+- **Kategori 9-12 (model DB — count/list/status/recommendation)**: sebagian besar OK (count/list/status/cek-nama semua benar terhadap data live). **2 temuan baru**:
+  1. Pola "X ada berapa?" (kata "berapa" di AKHIR kalimat, bukan langsung sebelum kata "model") tidak match regex `is_model_count_query()` (`\bberapa\s+model\b`) — jatuh ke NB fallback generik. Contoh: "Model kategori kids ada berapa?", "Model remaja yang aktif ada berapa?". Perbaikan berisiko reintroduce BUG-6 (over-broad "berapa") kalau tidak hati-hati — butuh investigasi khusus seperti BUG-6 dulu.
+  2. "Model apa saja yang belum tersedia?" — filter TERBALIK: minta yang TIDAK tersedia, hasil malah tampilkan yang TERSEDIA. Frasa "tidak tersedia"/"unavailable" sudah benar (BUG-3 lama), tapi "belum tersedia" (sinonim natural) tidak dikenali sebagai filter unavailable — gap keyword di `extract_model_filters()`.
+- **Kategori 14 (multi-intent tambahan)**: **Temuan baru signifikan, 2 jenis**:
+  1. "Jadwal kelas kapan dan di mana lokasinya?" dan "Apa syarat pendaftaran dan berapa biayanya?" — `detect_all_topic_intents()` **BENAR** mendeteksi kedua intent (dikonfirmasi lewat pemanggilan langsung), tapi jawaban final HANYA tampilkan 1 dari 2 bagian. Bug ada di komposisi/sintesis jawaban (`response_orchestrator.py` / `handle_multi_intent()`), **BUKAN di deteksi**. `response_orchestrator.py` logic-nya dilindungi guardrail ketat — TIDAK disentuh.
+  2. "Program apa saja yang ada dan siapa ownernya?" dan "Bagaimana cara daftar dan apa saja programnya?" — di sini `detect_all_topic_intents()` SENDIRI cuma temukan 1 intent (bukan 2), karena `is_homepage_info_query()`/`is_program_query()` gagal match di dalam kalimat gabungan. Ini gap di level detector (app.py), pola serupa Grup D tapi kombinasi intent yang berbeda dari yang sudah diperbaiki.
+- **Kategori 15-16 (bahasa natural, ambigu di luar 3 di A5)**: sebagian OK ("Mau tanya dong soal academy ini"/"Bantuin dong" → greeting + arahan wajar). **Temuan baru**: "Gmn caranya join?"/"Boleh minta info ga?"/pertanyaan random lain (bahkan "1+1 berapa?") sering diklasifikasi NB ke kelas `registration_info` dengan confidence TINGGI (0.6-0.97) TAPI **tidak ada handler konten untuk kelas ini** — selalu fallback "informasi belum tersedia, hubungi admin", kontradiktif dengan confidence tinggi yang ditampilkan. Ini menyentuh klasifikasi NB (dilindungi) — dilaporkan saja, tidak disentuh.
+- **Kategori 17-18 (luar konteks, edge case)**: OK — "siapa presiden Indonesia"/"cuaca hari ini" → out-of-scope yang benar; gibberish → clarification (wajar).
+
+### Bagian C — backlog cleanup
+
+- **C1 — FIXED, commit `f320d10`.** 5 entry `REFERENCE_MAP` lain (`di sana`, `disana`, `yang tadi`, `yang tersebut`, `tadi`) diberi guard yang sama seperti "itu": skip substitusi kalau `current_topic` masih `None`. Set baru `_TOPIC_DEPENDENT_PRONOUNS`. Cek idiom "apa itu X" TETAP eksklusif untuk "itu" saja (tidak ada idiom setara untuk pronoun lain). Diverifikasi langsung via `ConversationMemory.resolve_reference()`: kelima pronoun sekarang tidak disubstitusi saat topic None, tapi tetap substitusi benar saat topic sudah ada.
+- **C2 — FIXED, commit `1901d85`.** Entry dead-code `"info itu"` dihapus dari `REFERENCE_MAP`. Dikonfirmasi tidak ada perubahan perilaku (entry "itu" selalu duluan konsumsi substring "itu" di dalamnya).
+- **C3 — DIDOKUMENTASIKAN, tidak ada perubahan kode.** Tidak ada `.env.example` di project. `.env` (root maupun `chatbot_hybrid/.env`) sudah di-gitignore, tidak pernah ter-track — sesuai instruksi, **TIDAK disentuh sama sekali** (bahkan untuk komentar). `GEMINI_API_KEY` di `chatbot_hybrid/.env` masih berisi placeholder (`isi_api_key_gemini_kamu`), bukan key asli. Status dead-config tetap seperti di §5 item 7 — perlu keputusan user (implementasi fallback beneran atau hapus).
+- **C4 — RENCANA DITUNJUKKAN, BELUM DITERAPKAN.** Audit 3 blok inisialisasi `openai_client` (`app.py:72-79` sebelum `load_dotenv()` jadi selalu `None` sia-sia; `app.py:782-792` blok benar dengan validasi `sk-`; `app.py:846-851` overwrite tanpa validasi — bug yang sudah lama ditandai komentar Tahap 5). Rencana konsolidasi ke 1 blok (posisi Blok 2, validasi `sk-` dipertahankan) sudah ditunjukkan lengkap ke user, menunggu approval eksplisit sebelum dieksekusi.
+- **C5 — FIXED, commit `9d2714b`.** 2 gap keyword: (1) `schedule_info.location_only` ditambah keyword varian "dimana" satu-kata (`jadwal kelas dimana`, `kelas dimana`, `dimana jadwal`, `dimana kelas`) — sebelumnya cuma cover "di mana" dua kata. (2) `contact_admin.address_social` specificity dinaikkan 1.3→1.6 (bukan hapus keyword "admin" dari field `whatsapp`, supaya tidak merusak query existing seperti "saya ingin tanya admin langsung" yang cuma match via kata "admin"). Diverifikasi langsung via `select_knowledge_answer()`: instagram/ig/follow query sekarang benar ke variant alamat, hubungi/kontak/nomor tetap benar ke variant WhatsApp.
+
+### Regression suite kumulatif Bagian A + C
+Baseline baru `regression_baseline_post_bagianA_bagianC_fix.json` (commit `2643437`) — self-consistent 3x run → **94/94 SAMA**. Dibanding baseline SEBELUMNYA (`regression_baseline_post_variant_tie_fix.json`): **93 SAMA, 1 BERUBAH** — 1 itu adalah drift A3 yang sudah diketahui dan sah (`berapa byaya pendaftaran` pilih variant `pricing_sensitive` berbeda karena pool diperluas). **0 regresi tak terduga.**
+
+---
+
 ## 4. Regression Suite
 
 **File:** `chatbot_hybrid/regression_suite.py` (pertama kali commit `f9d5235`, mode `--ignore-wrapper` ditambahkan di `c44ef74`, mode `--tolerate-variant-tie` + `compare_tolerant_variants()` ditambahkan di `56563c1`).
 
 **Baseline yang ADA di repo (persisten, ter-commit):**
-- **`chatbot_hybrid/regression_baseline_post_variant_tie_fix.json`** (commit `2563da0`) — **BASELINE RUJUKAN TERBARU, PAKAI INI untuk audit berikutnya.** Snapshot 94 query, diambil SETELAH fix random tie-break diterapkan (jadi sudah mencakup SEMUA fix sampai sesi ini, termasuk Batch 1-4, Tahap 4-5, Grup A-D, dan fix tie-break). Diverifikasi self-consistent 3x run berturut-turut → 94/94 SAMA dengan `--ignore-wrapper --tolerate-variant-tie`.
+- **`chatbot_hybrid/regression_baseline_post_bagianA_bagianC_fix.json`** (commit `2643437`) — **BASELINE RUJUKAN TERBARU, PAKAI INI untuk audit berikutnya.** Snapshot 94 query, diambil SETELAH fix Bagian A (A1, A3) + Bagian C (C1, C2, C5) sesi ini. Mencakup SEMUA fix sampai sesi ini. Diverifikasi self-consistent 3x run berturut-turut → 94/94 SAMA dengan `--ignore-wrapper --tolerate-variant-tie`.
+- `chatbot_hybrid/regression_baseline_post_variant_tie_fix.json` (commit `2563da0`) — baseline SEBELUMNYA, masih valid sebagai arsip histori (mencakup Batch 1-4, Tahap 4-5, Grup A-D, fix tie-break, Bagian 4) tapi SEKARANG akan selalu tunjukkan 1 "BERUBAH" (drift A3 yang sah, lihat Bagian 5) — jangan dipakai lagi sebagai baseline rutin.
 - `chatbot_hybrid/regression_baseline_post_batch1.json` (commit `70b94ab`) — snapshot LAMA, diambil SETELAH Batch 1 saja (fix BUG-1/2/4), SEBELUM Batch 2-4/Tahap 4-5/Grup A-D/fix tie-break. **Dipertahankan sebagai arsip histori** (bukti before/after tiap batch dari awal), TAPI jangan dipakai lagi sebagai baseline pembanding rutin — akan selalu menunjukkan 5 "BERUBAH" yang sudah dijelaskan di bawah (bukan regresi, cuma baseline-nya sendiri yang basi).
 
 **Baseline yang PERNAH dipakai tapi TIDAK persisten (cuma di scratchpad sesi, sudah hilang):**
@@ -205,13 +256,13 @@ python regression_suite.py
 # Jalankan + simpan hasil + bandingkan dengan baseline TERBARU
 # (--ignore-wrapper WAJIB, --tolerate-variant-tie WAJIB sejak fix tie-break):
 python regression_suite.py --quiet --output hasil.json \
-    --compare-against regression_baseline_post_variant_tie_fix.json \
+    --compare-against regression_baseline_post_bagianA_bagianC_fix.json \
     --ignore-wrapper --tolerate-variant-tie
 ```
 - `--ignore-wrapper` — abaikan variasi kalimat pembuka/penutup/transisi ACAK dari `nlu_engine.py` (`random.choice` di greeting/transition templates) yang bukan bagian isi jawaban sebenarnya.
 - `--tolerate-variant-tie` — **WAJIB dipakai bersama `--ignore-wrapper` sejak fix random tie-break** (lihat Bagian 2 sesi ini). 4 field (`about_academy`, `registration_requirements`, `homepage_info`, `schedule_info`) punya pool varian yang skornya tie untuk query umum — `select_best_variant()` sekarang sengaja memilih ACAK di antara yang tie (bukan lagi selalu varian terpendek), supaya semua varian SSOT terpakai bergantian. Tanpa flag ini, query yang menyentuh 4 field itu akan salah ditandai "BERUBAH" padahal cuma varian pool yang berbeda (bukti: run 5x berturut-turut, `jadwal kelas`/`jadwl kelas kpan` flip-flop antar 2 varian). **Flag ini TETAP memvalidasi keanggotaan pool** (bukan skip buta) — reply yang bukan anggota pool sah tetap ditandai BERUBAH (diverifikasi negatif dengan reply yang sengaja disabotase 1 karakter).
 
-**Terhadap baseline TERBARU (`regression_baseline_post_variant_tie_fix.json`) dengan kedua flag: seharusnya 94/94 SAMA, 0 BERUBAH.** Kalau ada yang BERUBAH, itu regresi asli — investigasi.
+**Terhadap baseline TERBARU (`regression_baseline_post_bagianA_bagianC_fix.json`) dengan kedua flag: seharusnya 94/94 SAMA, 0 BERUBAH.** Kalau ada yang BERUBAH, itu regresi asli — investigasi.
 
 **Terhadap baseline LAMA (`regression_baseline_post_batch1.json`, arsip histori) dengan kedua flag — 5 query masih SELALU "BERUBAH" (turun dari 7 sebelum fix tie-break; 2 query schedule_info sekarang berhasil ditoleransi dengan benar). INI BUKAN REGRESI:**
 | Query | Fix yang menyebabkan perubahan |
@@ -234,25 +285,36 @@ Kalau suatu saat jumlah "BERUBAH" terhadap baseline TERBARU **lebih dari 0**, at
 
 1. **BUG-7 lapis 2** — typo tolerance "romaja"→"remaja" tetap gagal walau kosakata sudah ditambahkan ke `DOMAIN_VOCAB` (`modules/typo_corrector.py`), karena `QRatio("romaja","remaja") = 83.33` di bawah `TYPO_CORRECTION_THRESHOLD = 88`. Perlu keputusan: turunkan threshold (butuh uji efek-samping menyeluruh, sama ketatnya dengan BUG-5) atau ganti mekanisme jadi daftar pasangan-typo eksplisit.
 2. **BUG-8** — rekomendasi model berdasar tema (mis. "hijab", "tema laut") tidak difilter sama sekali, `handle_model_recommendation()` cuma ubah kalimat pembuka tanpa filter nyata. Butuh keputusan bisnis (apakah fitur tema perlu dibangun, atau cukup jujurkan ke user bahwa tema belum didukung).
-3. **5 entry `REFERENCE_MAP`** (`modules/nlu_engine.py`) yang berbagi bug "default topic ke 'pendaftaran' saat `current_topic=None`" — SAMA seperti "itu" yang sudah diperbaiki, tapi TIDAK diperbaiki karena scope Grup A #1 sengaja dibatasi ke "itu" saja: `di sana`, `disana`, `yang tadi`, `yang tersebut`, `tadi`. Dampak lebih kecil karena kata-kata ini jarang muncul dalam idiom non-anaforik seperti "apa itu X".
-4. **Dead-code entry `"info itu"`** di `REFERENCE_MAP` — tidak pernah bisa match karena entry `"itu"` (urutan lebih dulu di dict) selalu duluan mengonsumsi substring "itu" di dalamnya. Kosmetik, tidak berbahaya (keduanya menuju `{active_topic}` yang sama), tapi sia-sia.
-5. **2 gap keyword pre-existing** ditemukan Batch 3, TIDAK diperbaiki:
-   - `schedule_info.location_only` — keyword `["di mana jadwal","lokasi kelas","tempat kelas"]` tidak menjangkau variasi natural ("jadwal kelas dimana ya").
-   - `contact_admin.whatsapp` — keyword `"admin"` terlalu generik, selalu mengalahkan `address_social` kapan pun kata "admin" muncul.
-6. **3 blok inisialisasi `openai_client`** (app.py:73-77, ~782-791, ~842-847) saling menimpa — blok terakhir menghapus validasi `.startswith("sk-")` dari blok kedua. Sudah diberi komentar (Tahap 5), logic belum diubah — butuh keputusan konsolidasi jadi 1 blok saja.
-7. **`GEMINI_API_KEY` dead config** — ada di `.env`, tidak dipakai kode manapun. Perlu diputuskan: implementasikan fallback OpenAI→Gemini beneran, atau hapus dari `.env` supaya tidak membingungkan.
+3. ~~5 entry `REFERENCE_MAP`... `di sana`, `disana`, `yang tadi`, `yang tersebut`, `tadi`~~ — **FIXED Bagian 5 (C1), commit `f320d10`.**
+4. ~~Dead-code entry `"info itu"` di `REFERENCE_MAP`~~ — **FIXED Bagian 5 (C2), commit `1901d85`.**
+5. ~~2 gap keyword pre-existing (`schedule_info.location_only`, `contact_admin.whatsapp`)~~ — **FIXED Bagian 5 (C5), commit `9d2714b`.**
+6. **3 blok inisialisasi `openai_client`** (app.py:73-77, ~782-791, ~842-847) saling menimpa — blok terakhir menghapus validasi `.startswith("sk-")` dari blok kedua. **Rencana konsolidasi lengkap sudah dibuat Bagian 5 (C4)** — belum diterapkan, menunggu approval eksplisit terpisah dari user untuk item ini spesifik.
+7. **`GEMINI_API_KEY` dead config** — ada di `.env` (`chatbot_hybrid/.env`, isinya masih placeholder `isi_api_key_gemini_kamu`), tidak dipakai kode manapun. Dikonfirmasi ulang Bagian 5 (C3) — `.env` sengaja TIDAK disentuh (di luar git tracking, config user). Masih perlu diputuskan: implementasikan fallback OpenAI→Gemini beneran, atau hapus dari `.env` supaya tidak membingungkan.
 8. **`technical`/`join_registration_info` stale di `label_mapping.json`** — **WON'T FIX**, dampak nol (file ini terbukti hanya dibaca 1 endpoint informasional `/intents`, tidak pernah memengaruhi routing).
 9. **Tahap 6 — refactor `chat()` jadi modular** — **BELUM DIKERJAKAN SAMA SEKALI**. `chat()` saat ini adalah satu fungsi raksasa (~1000+ baris) dengan banyak layer sekuensial dan (dikonfirmasi Tahap 2) setidaknya 1 blok kode duplikat/tidak terjangkau (Layer "2.1-2.3" di app.py yang secara struktural tidak pernah dieksekusi karena Layer 4 sudah `return` duluan untuk kondisi identik — belum pernah dihapus). Murni maintainability, DITUNDA karena risiko tinggi (menyentuh struktur inti routing) — perlu sesi terpisah dengan rencana matang.
 10. **Bagian 1 sesi ini**: tidak ditemukan bug baru (stale process, sudah confirmed resolved dengan sendirinya) — tidak ada item baru untuk ditambahkan di sini.
 11. **Bagian 2 sesi ini**: root cause "layer cache terpisah" ternyata random tie-break starvation di `select_best_variant()` — **SUDAH DIPERBAIKI**, lihat §3 Bagian 2 dan commit `cab631a`/`56563c1`/`2563da0`. Logging debug sementara yang dipasang untuk investigasi ini juga **sudah dibersihkan** (commit `30b5739`) setelah root cause terbukti dan diperbaiki. Tidak ada item terbuka dari investigasi ini.
 12. **Bagian 3 sesi ini**: stale process Flask terulang (kedua kalinya) setelah fix Bagian 2 di-commit — proses lama belum sempat restart. **SUDAH DIPERBAIKI PERMANEN**: Flask sekarang jalan dengan `use_reloader=True` (commit `32e5c55`, host/port tetap `0.0.0.0:5000`), jadi kelas masalah ini seharusnya tidak terulang lagi ke depannya. Lihat §3 Bagian 3 untuk detail pembuktian. **Catatan**: reloader ini TIDAK memantau `data/*.json` — edit ke `academy_enhanced.json` tetap butuh restart manual (lihat Bagian 4).
 13. **`become_model_info` field `full` punya campuran format list vs prosa** — sejak Bagian 4 sesi ini, pool field `full` berisi 1 variant list bernomor panjang + 2 variant prosa pendek sebagai kandidat bersama untuk query umum "gimana cara jadi model". Diterima apa adanya per keputusan eksplisit user (bukan bug) — evaluasi ulang (mis. pisahkan list ke field terpisah untuk pertanyaan lebih spesifik) kalau UX terasa tidak konsisten di kemudian hari.
+14. **A5 — pertanyaan ambigu, opsi clarification terlalu sempit** — root cause di `rank_clarification_candidates()`/`candidate_gap` filtering (`modules/nlu_engine.py`), LOGIC Clarification Engine yang dilindungi guardrail. Lihat Bagian 5 A5 untuk detail lengkap. Butuh izin eksplisit terpisah sebelum dikerjakan — bukan sekadar ubah teks template.
+15. **Layer "sensitive keyword detection" (`is_sensitive_query()`) punya 1 STRING HARDCODED TUNGGAL** (`app.py:3361` & duplikat di `app.py:3535`/`4166`) — beda dari `pricing_sensitive` (sudah diperbaiki A3), layer ini benar-benar cuma 1 kalimat, tidak pernah bervariasi. Ditemukan Bagian 5B, belum diperbaiki, butuh keputusan konten (tambah pool variant serupa A3, atau biarkan karena ini genuinely fallback/safety-net).
+16. **`is_model_count_query()` tidak match pola "X ada berapa?"** (kata "berapa" di AKHIR kalimat) — regex `\bberapa\s+model\b` cuma cover "berapa" tepat sebelum "model". Contoh gagal: "Model kategori kids ada berapa?", "Model remaja yang aktif ada berapa?" (jatuh ke NB fallback generik). Ditemukan Bagian 5B. Perbaikan berisiko reintroduce BUG-6 kalau regex diperlonggar sembarangan — butuh investigasi khusus seperti proses BUG-6 dulu, bukan quick-fix.
+17. **Filter "belum tersedia" tidak dikenali sebagai unavailable-filter** — "tidak tersedia"/"unavailable" sudah benar (BUG-3), tapi sinonim natural "belum tersedia" tidak match apa pun di `extract_model_filters()`, jatuh balik ke default (list SEMUA yang tersedia — kebalikan dari yang diminta). Ditemukan Bagian 5B ("Model apa saja yang belum tersedia?"). Perlu tambah keyword "belum tersedia" ke deteksi unavailable_only.
+18. **Multi-intent kehilangan 1 bagian jawaban meski deteksi BENAR** — untuk kombinasi seperti "jadwal+lokasi" dan "syarat+biaya", `detect_all_topic_intents()` sudah benar temukan kedua intent, tapi jawaban final cuma tampilkan 1. Bug ada di sintesis/komposisi jawaban (`response_orchestrator.py`/`handle_multi_intent()`), BUKAN di deteksi. Ditemukan Bagian 5B. **Menyentuh `response_orchestrator.py` yang dilindungi guardrail ketat — butuh izin eksplisit terpisah**, prioritas tinggi karena silently drop informasi.
+19. **Multi-intent gagal terdeteksi untuk kombinasi baru** — "program+owner" dan "daftar+program" tidak terdeteksi sebagai multi-intent sama sekali (`is_homepage_info_query()`/`is_program_query()` gagal match di kalimat gabungan). Beda dari #18: ini gap di level detector (app.py), bukan orchestrator. Ditemukan Bagian 5B, pola serupa Grup D tapi kombinasi intent berbeda.
+20. **NB class `registration_info` tidak punya handler konten** — sering diklasifikasi dengan confidence TINGGI (0.6-0.97, termasuk untuk pertanyaan tak relevan seperti "1+1 berapa?") tapi selalu fallback "informasi belum tersedia" — kontradiktif dengan confidence tinggi yang ditampilkan ke user. Ditemukan Bagian 5B. Menyentuh klasifikasi NB (dilindungi) — perlu keputusan: kasih `registration_info` konten nyata, atau investigasi kenapa NB sering salah prediksi ke kelas ini.
 
 ---
 
 ## 6. Daftar commit git lengkap
 
 ```
+2643437 test: add regression baseline snapshot post-Bagian-A/C fixes
+9d2714b content: fix 2 pre-existing keyword gaps (C5)
+1901d85 chore: remove dead REFERENCE_MAP entry "info itu" (C2)
+f320d10 fix: apply "no real topic yet" guard to 5 more REFERENCE_MAP pronouns (C1)
+a3926ca content: add variant variety to pricing_sensitive pool (A3)
+5f5cb14 fix: recognize bare model-name queries with no "model"/"status" keyword (A1)
 dcaf3ad content: add owner-only homepage_info variant and new benefits_joining variant
 fa018e5 content: add prose-style become_model_info variants for general "how" queries
 8c3eec4 content: split registration_steps online/next-step answers from generic list (Grup C pattern)
