@@ -160,6 +160,29 @@ Setelah fix Bagian 2 (`cab631a`) di-commit, user test manual 8x berturut-turut l
 - **Fix permanen — commit `32e5c55`**: `app.run(host="0.0.0.0", port=5000, debug=False, use_reloader=True)` — host/port TIDAK berubah. `debug` tetap `False` (debugger interaktif Werkzeug tidak diaktifkan, cuma auto-restart saat file berubah). Diverifikasi: edit trivial (tambah 1 baris komentar kosong) memicu log `Restarting with watchdog (windowsapi)` — Werkzeug otomatis pakai reloader watchdog (package `watchdog` sudah terpasang di environment ini), BUKAN `Restarting with stat` seperti reloader fallback default; keduanya sama-sama valid, watchdog lebih efisien. Revert edit trivial juga memicu restart sekali lagi (dikonfirmasi log).
 - **Efek samping yang perlu diketahui**: dengan reloader aktif, akan selalu ada **2 proses `python.exe`** saat Flask jalan (1 proses watcher/monitor + 1 proses worker yang benar-benar bind ke port 5000) — ini NORMAL, bukan tanda ada 2 server konflik. Kalau mengecek "berapa proses python yang jalan" di masa depan, jangan kaget lihat 2.
 - **Dampak ke depan**: sejak fix ini, edit ke `app.py`/`modules/*.py`/apa pun yang di-import Flask akan otomatis ter-reload dalam beberapa detik — restart manual biasanya TIDAK perlu lagi. Kalau reloader gagal mendeteksi perubahan tertentu (jarang, tapi bisa terjadi untuk file yang di luar working directory watch-nya Werkzeug), restart manual seperti biasa tetap jadi fallback.
+- **CAVEAT PENTING ditemukan sesi ini (Bagian 4)**: `use_reloader=True` HANYA memantau file `.py` yang ter-import (perilaku default Werkzeug, baik varian `stat` maupun `watchdog`). `data/academy_enhanced.json` (dan file data lain) **dimuat SEKALI** ke `ACADEMY_DATA` saat Flask start (`app.py`, module-level `json.load`) dan **TIDAK** ikut dipantau reloader — edit ke file JSON **tidak** otomatis memicu restart. Restart manual TETAP WAJIB setelah mengedit `academy_enhanced.json`/`faq.json`/dll.
+
+---
+
+## Bagian 4 (sesi ini) — update konten: 4 field disesuaikan dengan spec asli project
+
+Izin eksplisit user untuk mengubah ISI TEKS (bukan logic/routing) di `data/academy_enhanced.json`, untuk 4 kelompok field. Commit terpisah per kelompok:
+
+1. **`about_academy`** (commit `ae04be8`) — tambah 1 variant ke-4 di pool (sekarang 4 variant), sesuai teks spec. 3 variant lama tidak disentuh.
+2. **`registration_steps`** (commit `8c3eec4`) — tambah 2 variant baru (konfirmasi ya/tidak "bisa online", dan jawaban "langkah selanjutnya setelah daftar"), plus 2 `knowledge_fields` baru (`online_confirmation`, `next_step`) dengan `strict_keywords` + `variant_filter_keywords` mengisolasi masing-masing ke variant barunya sendiri — pola PERSIS Grup C. Field lama (`register_page`, `full`) juga diberi `variant_filter_keywords` supaya tetap terkunci ke 3 variant list lama saja, tidak kebocoran ke 2 variant baru.
+3. **`become_model_info`** (commit `fa018e5`) — tambah 2 variant prosa (bukan list bernomor) untuk pertanyaan umum "gimana cara jadi model". Variant list lama TIDAK dihapus; `variant_filter_keywords` field `full` diperluas supaya ketiganya (1 list + 2 prosa) jadi kandidat bersama.
+4. **`homepage_info` + `benefits_joining`** (commit `dcaf3ad`) — tambah 1 variant baru masing-masing (versi owner tanpa embel-embel prestasi; versi manfaat dengan "kepercayaan diri"). Tidak ada `knowledge_fields` entry yang perlu diubah untuk keduanya (sudah general/pool-wide dari awal).
+
+**Verifikasi live** (lewat `/chat` langsung ke Flask, 5-8x per query, plus 5-6x lewat jalur browser→Laravel:8000→Flask:5000 asli untuk query multi-intent):
+- Semua variant baru terbukti bisa muncul; semua variant lama terbukti masih bisa muncul (tidak ada yang mati/hilang).
+- `registration_steps`: "apakah pendaftaran bisa online" dan "setelah daftar langkah selanjutnya apa" **100% deterministik** ke variant barunya masing-masing (6/6 run) — isolasi field bekerja sempurna, bukan tie.
+- **Temuan sampingan (bukan regresi, pre-existing)**: query "cara buat akun"/"halaman register"/"isi formulir" TERNYATA tidak pernah sampai ke field `register_page` lewat `/chat` — dicegat lebih dulu oleh layer `technical_support`/NB classifier (perilaku ini sudah ada SEBELUM sesi ini, tidak terkait perubahan konten). Isolasi `register_page` sendiri dikonfirmasi BENAR lewat pemanggilan `select_knowledge_answer()` langsung (bypass layer di atasnya) — hasilnya tetap 3 variant list lama, tidak bocor ke variant baru.
+- `become_model_info`: untuk query yang literally mengandung kata "profesional" (mis. "gimana caranya jadi model profesional"), 2 variant prosa baru **menang skor secara deterministik** (bukan tie) atas variant list lama — legitimate karena kata "profesional" muncul persis di variant baru. Untuk query lebih pendek tanpa "profesional" (mis. "cara jadi model"), ketiganya baru benar-benar tie dan random.
+- `homepage_info`: untuk pola "siapa owner...", variant baru (tanpa prestasi) **menang skor deterministik** (bukan tie) karena lebih match secara literal — sesuai maksud user untuk jalur multi-intent owner+manfaat.
+
+**Regression suite**: 3x run `--ignore-wrapper --tolerate-variant-tie` terhadap `regression_baseline_post_variant_tie_fix.json` → **94/94 SAMA, 0 BERUBAH**, konsisten.
+
+**Item backlog baru** (lihat §5) — `become_model_info` field `full` sekarang punya campuran format (1 list bernomor panjang + 2 prosa pendek) sebagai kandidat bersama; diterima apa adanya per keputusan user, dicatat untuk evaluasi ulang kalau UX terasa tidak konsisten nanti.
 
 ---
 
@@ -222,13 +245,18 @@ Kalau suatu saat jumlah "BERUBAH" terhadap baseline TERBARU **lebih dari 0**, at
 9. **Tahap 6 — refactor `chat()` jadi modular** — **BELUM DIKERJAKAN SAMA SEKALI**. `chat()` saat ini adalah satu fungsi raksasa (~1000+ baris) dengan banyak layer sekuensial dan (dikonfirmasi Tahap 2) setidaknya 1 blok kode duplikat/tidak terjangkau (Layer "2.1-2.3" di app.py yang secara struktural tidak pernah dieksekusi karena Layer 4 sudah `return` duluan untuk kondisi identik — belum pernah dihapus). Murni maintainability, DITUNDA karena risiko tinggi (menyentuh struktur inti routing) — perlu sesi terpisah dengan rencana matang.
 10. **Bagian 1 sesi ini**: tidak ditemukan bug baru (stale process, sudah confirmed resolved dengan sendirinya) — tidak ada item baru untuk ditambahkan di sini.
 11. **Bagian 2 sesi ini**: root cause "layer cache terpisah" ternyata random tie-break starvation di `select_best_variant()` — **SUDAH DIPERBAIKI**, lihat §3 Bagian 2 dan commit `cab631a`/`56563c1`/`2563da0`. Logging debug sementara yang dipasang untuk investigasi ini juga **sudah dibersihkan** (commit `30b5739`) setelah root cause terbukti dan diperbaiki. Tidak ada item terbuka dari investigasi ini.
-12. **Bagian 3 sesi ini**: stale process Flask terulang (kedua kalinya) setelah fix Bagian 2 di-commit — proses lama belum sempat restart. **SUDAH DIPERBAIKI PERMANEN**: Flask sekarang jalan dengan `use_reloader=True` (commit `32e5c55`, host/port tetap `0.0.0.0:5000`), jadi kelas masalah ini seharusnya tidak terulang lagi ke depannya. Lihat §3 Bagian 3 untuk detail pembuktian.
+12. **Bagian 3 sesi ini**: stale process Flask terulang (kedua kalinya) setelah fix Bagian 2 di-commit — proses lama belum sempat restart. **SUDAH DIPERBAIKI PERMANEN**: Flask sekarang jalan dengan `use_reloader=True` (commit `32e5c55`, host/port tetap `0.0.0.0:5000`), jadi kelas masalah ini seharusnya tidak terulang lagi ke depannya. Lihat §3 Bagian 3 untuk detail pembuktian. **Catatan**: reloader ini TIDAK memantau `data/*.json` — edit ke `academy_enhanced.json` tetap butuh restart manual (lihat Bagian 4).
+13. **`become_model_info` field `full` punya campuran format list vs prosa** — sejak Bagian 4 sesi ini, pool field `full` berisi 1 variant list bernomor panjang + 2 variant prosa pendek sebagai kandidat bersama untuk query umum "gimana cara jadi model". Diterima apa adanya per keputusan eksplisit user (bukan bug) — evaluasi ulang (mis. pisahkan list ke field terpisah untuk pertanyaan lebih spesifik) kalau UX terasa tidak konsisten di kemudian hari.
 
 ---
 
 ## 6. Daftar commit git lengkap
 
 ```
+dcaf3ad content: add owner-only homepage_info variant and new benefits_joining variant
+fa018e5 content: add prose-style become_model_info variants for general "how" queries
+8c3eec4 content: split registration_steps online/next-step answers from generic list (Grup C pattern)
+ae04be8 content: add about_academy variant matching spec wording
 32e5c55 chore: enable Flask auto-reload for development to prevent stale process issues
 30b5739 chore: remove temporary debug logging from ChatbotController
 2563da0 test: add regression baseline snapshot post-variant-tie-fix
