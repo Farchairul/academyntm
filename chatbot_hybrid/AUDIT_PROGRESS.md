@@ -413,7 +413,7 @@ Plus 1 field kategori RENDAH (same-intent, salah sub-field bukan salah topik): `
 ---
 
 ## Bagian 10 — Admin Panel Audit (Chatbot Management & Training)
-## Status: AUDIT SELESAI, FIX BELUM DIKERJAKAN
+## Status: AUDIT SELESAI, FIX 1 & FIX 2 SELESAI DIKERJAKAN DAN DIVERIFIKASI
 
 ### Konteks
 User menemukan 2 masalah di halaman admin `/admin/chatbot-management`:
@@ -432,18 +432,32 @@ User menemukan 2 masalah di halaman admin `/admin/chatbot-management`:
 - Match persis dengan log Flask terpisah di waktu yang sama
 - Root cause "kelihatan gaada apa-apa": `syncRetrain()` di JS cuma tampilkan pesan "masuk antrian" begitu job di-dispatch, lalu `loadAnalytics()` dipanggil SEKALI SAJA sebelum job selesai diproses (karena job-nya async lewat queue). TIDAK ADA polling/refresh otomatis setelahnya — user harus refresh manual untuk tahu training sudah selesai.
 
-### Rencana fix (BELUM DIEKSEKUSI, tunggu instruksi sesi berikutnya)
+### FIX 1 — race condition + surface real error — SELESAI, commit `b2afc16`
 
-**FIX 1 — race condition + surface real error:**
-1. `nb_trainer.py`: atomic write (temp file + `os.replace()`) untuk kedua file pkl
-2. `evaluation.py`: bungkus `pickle.load()` (baris ~118-119) dengan try/except + retry singkat
-3. Frontend: tampilkan `data.detail` saat evaluasi gagal, bukan cuma pesan generik
-4. Rencana commit: `"fix: admin panel - atomic model file write + surface real error detail in evaluation UI"`
+1. `nb_trainer.py`: fungsi baru `_atomic_pickle_dump()` — tulis ke temp file (`tempfile.mkstemp` di direktori yang sama) lalu `os.replace()` ke nama final, dipakai untuk `nb_model.pkl` DAN `tfidf_vectorizer.pkl`.
+2. **Temuan tambahan saat verifikasi (di luar rencana awal, ditambahkan karena bukti langsung):** `os.replace()` sendiri ternyata bisa gagal dengan `PermissionError` (WinError 5) di Windows kalau pembaca lain kebetulan punya file lama terbuka persis di waktu yang sama — dibuktikan lewat uji race presisi (thread writer+reader). Fix: `os.replace()` di-retry singkat (10x, jeda 0.3 detik) sebelum benar-benar menyerah.
+3. `evaluation.py`: `pickle.load()` (baris ~118-119 lama) dibungkus fungsi `_load_pickle_with_retry()` — try/except + retry 3x (jeda 0.7 detik) terhadap `UnpicklingError`/`EOFError`/`OSError`. Kalau tetap gagal setelah retry, `sys.exit(1)` dengan pesan jelas ke stdout (bukan traceback mentah).
+4. Frontend (`admin_chatbot_management.blade.php`): `runEvaluation()` sekarang menampilkan `data.detail` (bukan cuma `data.error`/`data.message`) saat evaluasi gagal, termasuk styling baru (`whitespace-pre-wrap`, warna merah saat `trainingStatus === 'failed'`) — class Tailwind yang dipakai (`whitespace-pre-wrap`, `break-words`, `overflow-y-auto`, `max-h-40`) dikonfirmasi ADA di bundle `tailwindcss@2.2.19` terkompilasi (lihat Bagian 8 soal risiko dead-class versi ini) sebelum dipakai.
 
-**FIX 2 — notifikasi training selesai:**
-1. Tambah polling singkat setelah dispatch, ATAU auto-refresh `loadAnalytics()` setelah delay wajar (pilih pendekatan lebih simpel/reliable saat eksekusi nanti)
-2. Tampilkan notifikasi/toast jelas saat training BENERAN selesai, idealnya termasuk angka accuracy hasil training baru
-3. Rencana commit: `"fix: admin panel - notify user when async training job completes"`
+**Verifikasi (bukan simulasi/opini, semua eksekusi nyata):**
+- Uji race presisi (4 thread reader tight-loop + 1 thread writer, objek besar untuk melebarkan window): pola LAMA (non-atomic) menghasilkan **240-258 torn read dari ~250-268 percobaan baca (≈96% gagal)**; pola BARU (atomic) — **0 torn read dari 133-161 percobaan baca**, di kondisi identik.
+- Uji realistis (bukan sintetis): 400 iterasi `train_naive_bayes_from_csv()` asli berjalan back-to-back di background SAAT BERSAMAAN dengan 10 proses `evaluation.py` asli dijalankan paralel — **0 kegagalan di kedua sisi** (semua 400 write sukses, semua 10 evaluasi sukses exit 0).
+- Uji fallback (bukan lagi race, tapi korupsi sungguhan): `nb_model.pkl` sengaja ditimpa data bukan-pickle → `evaluation.py` exit 1 dengan pesan `"ERROR: Gagal memuat nb_model.pkl/tfidf_vectorizer.pkl setelah beberapa percobaan... Detail: UnpicklingError: pickle data was truncated"` — jelas dan spesifik, bukan lagi generik.
+- Verifikasi end-to-end LEWAT JALUR ASLI (Laravel feature test `actingAs()` admin memanggil `POST /admin/chatbot-evaluation/run` sungguhan, yang men-spawn `evaluation.py` asli sebagai subprocess — bukan reimplementasi): respons JSON `detail` terbukti berisi pesan Python asli di atas persis. Kasus normal (file dipulihkan) tetap sukses seperti biasa.
+- Regression suite 94/94 SAMA, 0 BERUBAH (`regression_baseline_post_bagianA_bagianC_fix.json`).
+
+### FIX 2 — notifikasi training selesai — SELESAI, commit `ad5345a`
+
+**Pendekatan yang dipilih: polling singkat (bukan delay buta).** Alasan: durasi training tidak tetap (bisa beberapa detik untuk dataset kecil, bisa lebih lama), jadi delay tetap berisiko terlalu cepat (masih queued) atau membuat admin menunggu lebih lama dari perlu setelah run yang cepat. Polling terhadap sinyal status nyata (cache key job) lebih reliable.
+
+1. `App\Jobs\ProcessChatbotTraining`: tambah `RESULT_KEY` (cache key terpisah dari `LOCK_KEY` yang sudah ada) — diisi di `failed()` (mencakup SEMUA jalur gagal: Flask offline, exception umum, HTTP non-2xx) dan di akhir `handle()` untuk jalur sukses (menyimpan `model_info` asli dari respons Flask, termasuk `accuracy`).
+2. `ChatbotController::trainStatus()` + route baru `GET /chatbot/train/status` (di dalam grup middleware `['auth','admin']` yang sama dengan `/chatbot/train`) — endpoint ringan, cuma baca 2 cache key, kembalikan `{running, result}`.
+3. Frontend: `syncRetrain()` sekarang memanggil `pollTrainingStatus()` setelah dispatch sukses (bukan langsung selesai) — polling tiap 3 detik, maksimal ~40x (≈2 menit, jauh di atas durasi training normal). `trainingBusy` tetap `true` (spinner tombol tetap jalan) sampai job BENERAN selesai, bukan langsung lepas begitu job masuk antrian seperti sebelumnya. Saat selesai (`onTrainingFinished()`): sukses → tampilkan akurasi model baru langsung (format `"Training finished — new model accuracy: 87.13%. The model is now active."`, key i18n baru `cb_js_training_done_with_accuracy` id+en); gagal → tampilkan pesan error asli dari job; timeout (>2 menit tanpa update) → pesan jelas menyuruh cek Queue Worker, bukan menggantung selamanya.
+
+**Verifikasi (bukan simulasi, semua eksekusi nyata):**
+- Laravel feature test lewat jalur ASLI (`POST /chatbot/train` sungguhan → job asli → Flask asli → `GET /chatbot/train/status` sungguhan, cuma driver queue di-override ke `sync` supaya job selesai dalam siklus request test — job class/controller/Flask 100% sama dengan production): `/chatbot/train/status` melaporkan `running:false`, `result.status:"success"`, `result.model_info.accuracy:0.8713` — cocok persis dengan angka training asli.
+- **Verifikasi lewat browser sungguhan** (bukan cuma test otomatis): Laravel dev server + queue worker asli (`php artisan queue:listen --queue=chatbot-training`, driver `database` seperti production, BUKAN `sync`) + Flask asli dijalankan bersamaan; user login manual (Claude tidak mengetik password, sesuai kebijakan keamanan), Claude yang klik tombol "Sync & Retrain AI". Hasil: tombol menunjukkan spinner selama training berjalan, lalu OTOMATIS (tanpa refresh manual) menampilkan **"Training finished — new model accuracy: 87.13%. The model is now active."** di kartu status, plus `Last activity: ... - Training selesai` — persis skenario yang dilaporkan user sebagai "gaada apa-apa terjadi" sebelumnya, sekarang ada indikasi visual jelas.
+- Regression suite tidak dijalankan ulang untuk Fix 2 (tidak menyentuh kode Python NLU/retrieval sama sekali — murni Laravel routes/controller/job/Blade+JS + 4 string i18n baru); `php artisan test`/`php -l` dipakai untuk verifikasi sintaks PHP, Blade compile check (`blade.compiler->compileString()`), dan Node `--check` untuk sintaks JS yang diekstrak dari file blade.
 
 ### Cara pakai Admin Panel (referensi cepat, untuk sesi baru)
 1. Pastikan queue worker jalan dulu (`php artisan queue:listen` atau `start_queue_chatbot.bat`) SEBELUM klik Sync & Retrain AI
@@ -454,7 +468,7 @@ User menemukan 2 masalah di halaman admin `/admin/chatbot-management`:
 6. Chatbot Service/Top Intent card = data live
 
 ### Instruksi untuk sesi berikutnya
-Kalau user minta lanjutkan Fix 1 dan/atau Fix 2 di atas, jalankan sesuai rencana yang sudah tertulis — verifikasi tiap langkah, commit terpisah per fix (JANGAN digabung jadi 1 commit besar), lalu update kembali section "Status" di Bagian 10 ini dari "AUDIT SELESAI, FIX BELUM DIKERJAKAN" jadi ringkasan hasil akhir setelah fix selesai.
+Fix 1 (`b2afc16`) dan Fix 2 (`ad5345a`) SUDAH selesai dan diverifikasi (lihat detail di atas). Tidak ada tindak lanjut wajib untuk item ini. Catatan kecil kalau ada yang menyentuh area ini lagi: `chat_logs.db`, `nlp_pipeline/evaluation_result.json`, `nlp_pipeline/tfidf_vectorizer.pkl`/`nb_model.pkl` adalah artefak runtime (ditulis ulang tiap kali training/evaluasi jalan) — sudah `modified` di git dari sebelum sesi ini karena eksekusi normal aplikasi, BUKAN bagian dari perubahan kode Fix 1/Fix 2, sengaja tidak di-commit bersama kedua fix ini.
 
 ---
 
