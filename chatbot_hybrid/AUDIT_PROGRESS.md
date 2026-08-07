@@ -412,6 +412,52 @@ Plus 1 field kategori RENDAH (same-intent, salah sub-field bukan salah topik): `
 
 ---
 
+## Bagian 10 — Admin Panel Audit (Chatbot Management & Training)
+## Status: AUDIT SELESAI, FIX BELUM DIKERJAKAN
+
+### Konteks
+User menemukan 2 masalah di halaman admin `/admin/chatbot-management`:
+1. "Run Evaluation" kadang gagal dengan pesan generik "exit code tidak berhasil"
+2. "Sync & Retrain AI" terlihat "gaada apa-apa terjadi" setelah diklik
+
+### Root cause (audit SUDAH selesai, sudah dikonfirmasi lewat log server asli, BUKAN dugaan)
+
+**Masalah 1 — race condition file model:**
+- `nb_trainer.py` menulis `nb_model.pkl` dan `tfidf_vectorizer.pkl` secara NON-ATOMIC (langsung timpa file, tanpa tulis-ke-temp-lalu-rename)
+- `evaluation.py` baca file yang sama via `pickle.load()` (baris 118-119) TANPA try/except — kalau kebetulan baca SAAT training menimpa file, crash (`UnpicklingError`/`EOFError`) → exit code non-zero
+- Bug terpisah yang juga ditemukan: backend `runEvaluation()` SUDAH kirim `data.detail` (traceback Python asli) di response JSON, tapi frontend JS cuma baca `data.error || data.message` — `data.detail` TIDAK PERNAH ditampilkan. User cuma lihat pesan generik "exit code tidak berhasil" padahal error aslinya sudah dikirim backend.
+
+**Masalah 2 — training genuine sukses, UI tidak kasih tahu:**
+- Dikonfirmasi via log Laravel ASLI (bukan reproduksi): job dispatch `11:17:29` → training selesai `11:17:33` → status 200, `accuracy 0.8713`, `f1_macro 0.8698`, `precision_macro 0.8702`, `recall_macro 0.8728`, `train_samples 680`, `test_samples 171`
+- Match persis dengan log Flask terpisah di waktu yang sama
+- Root cause "kelihatan gaada apa-apa": `syncRetrain()` di JS cuma tampilkan pesan "masuk antrian" begitu job di-dispatch, lalu `loadAnalytics()` dipanggil SEKALI SAJA sebelum job selesai diproses (karena job-nya async lewat queue). TIDAK ADA polling/refresh otomatis setelahnya — user harus refresh manual untuk tahu training sudah selesai.
+
+### Rencana fix (BELUM DIEKSEKUSI, tunggu instruksi sesi berikutnya)
+
+**FIX 1 — race condition + surface real error:**
+1. `nb_trainer.py`: atomic write (temp file + `os.replace()`) untuk kedua file pkl
+2. `evaluation.py`: bungkus `pickle.load()` (baris ~118-119) dengan try/except + retry singkat
+3. Frontend: tampilkan `data.detail` saat evaluasi gagal, bukan cuma pesan generik
+4. Rencana commit: `"fix: admin panel - atomic model file write + surface real error detail in evaluation UI"`
+
+**FIX 2 — notifikasi training selesai:**
+1. Tambah polling singkat setelah dispatch, ATAU auto-refresh `loadAnalytics()` setelah delay wajar (pilih pendekatan lebih simpel/reliable saat eksekusi nanti)
+2. Tampilkan notifikasi/toast jelas saat training BENERAN selesai, idealnya termasuk angka accuracy hasil training baru
+3. Rencana commit: `"fix: admin panel - notify user when async training job completes"`
+
+### Cara pakai Admin Panel (referensi cepat, untuk sesi baru)
+1. Pastikan queue worker jalan dulu (`php artisan queue:listen` atau `start_queue_chatbot.bat`) SEBELUM klik Sync & Retrain AI
+2. Sync & Retrain AI = training model (async, lewat queue) — SAAT INI tidak ada notifikasi selesai di UI (lihat Masalah 2 di atas)
+3. Run Evaluation = ukur performa model aktif (sync, instan) — SAAT INI bisa gagal karena race condition kalau dijalankan berdekatan dengan training (lihat Masalah 1 di atas)
+4. Evaluation Report vs Activity Report = beda fungsi (metrik model vs riwayat chat), BUKAN redundan
+5. Training Mode/Primary Action card = teks statis (bukan data live)
+6. Chatbot Service/Top Intent card = data live
+
+### Instruksi untuk sesi berikutnya
+Kalau user minta lanjutkan Fix 1 dan/atau Fix 2 di atas, jalankan sesuai rencana yang sudah tertulis — verifikasi tiap langkah, commit terpisah per fix (JANGAN digabung jadi 1 commit besar), lalu update kembali section "Status" di Bagian 10 ini dari "AUDIT SELESAI, FIX BELUM DIKERJAKAN" jadi ringkasan hasil akhir setelah fix selesai.
+
+---
+
 ## 4. Regression Suite
 
 **File:** `chatbot_hybrid/regression_suite.py` (pertama kali commit `f9d5235`, mode `--ignore-wrapper` ditambahkan di `c44ef74`, mode `--tolerate-variant-tie` + `compare_tolerant_variants()` ditambahkan di `56563c1`).
