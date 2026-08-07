@@ -487,6 +487,42 @@ Root cause 2 lapis (sesuai dugaan backlog lama, kini dikonfirmasi & diperbaiki):
 
 ---
 
+## Bagian 12 (sesi ini) — Temuan 1-4 dari sesi testing manual UI: audit + fix + verifikasi
+
+**Konteks:** user melakukan testing manual lewat browser (`CHATBOT_DEBUG=true` aktif sementara) sambil memantau terminal Flask + Laravel + `laravel.log` secara live, menemukan 4 temuan baru. Root cause masing-masing dikonfirmasi via eksekusi nyata sebelum fix apa pun diterapkan; Temuan 1 & 3 melalui putaran audit-dulu → izin eksplisit → eksekusi.
+
+### Temuan 1 — Run Evaluation gagal 1x (asyncio/_overlapped) — OBSERVASI, BUKAN BUG AKTIF, TIDAK ADA FIX KODE
+User melaporkan 1x kegagalan "Run Evaluation" dengan traceback terpotong menunjuk `asyncio/__init__.py` baris 43 (`from .windows_events import *`, saat memuat native extension `_overlapped`/`_winapi`) — persis di titik yang sama seperti isu `os.replace()` Windows-native yang ditemukan di Bagian 10 Fix 1. Audit menyeluruh: command PERSIS yang dipakai `evaluationPythonCommands()` (Laravel) dijalankan manual berkali-kali (1x solo + stress test 15x concurrent, 3 proses × 5 ronde) — **SEMUA sukses, exit 0, 0 crash**. Tidak ada file shadowing stdlib (`asyncio.py`/`queue.py`), Flask dan `evaluation.py` memakai Python environment yang PERSIS SAMA (`py -3 app.py || python app.py` di `start_all.bat`), versi joblib 1.4.2 + scikit-learn 1.5.1 + Python 3.12.5 saling kompatibel, `_overlapped.pyd` utuh, disk cukup, Windows Defender real-time protection OFF.
+
+**Kesimpulan (diterima user): kemungkinan besar gangguan Windows-level sesaat, bukan bug kode — tidak reproducible.** Sengaja TIDAK ada perubahan kode. Catatan untuk masa depan: kalau terulang, catat waktu persis kejadian untuk dicocokkan dengan log Flask reloader (dugaan: bertabrakan dengan restart reloader yang JUGA memuat TensorFlow/sklearn berat di waktu yang sama, memperbesar peluang gangguan resource sesaat).
+
+### Temuan 2 — "kontak" salah dikoreksi jadi "kontrak" — FIXED, commit `1264f27`
+`QRatio("kontak","kontrak")=92.3` (di atas threshold 88) — "kontak" simply tidak ada di `DOMAIN_VOCAB` (bukan dari `TYPO_WHITELIST` BUG-7). Audit sistemik (kata dari keyword list app.py + kata umum sehari-hari) menemukan 5 kasus tambahan pola sama: `models→model`, `mode→model`, `small→mall`, `teen→teens`, `kami→kamis`. Fix: tambah keenam kata ke `DOMAIN_VOCAB`. 0 dampak baru ke koreksi lain (diverifikasi), regression suite 92/94 sama (2 sisanya pre-existing).
+
+### Temuan 3 — Tidak ada mekanisme out-of-domain detection — FIXED, commit `5e1451e` (cleanup training data) + `9645aff` (detector)
+
+**Root cause:** hanya 3 frasa hardcoded persis di `KNOWLEDGE_QUERY_ALIASES` (`apa kabar`, `cuaca hari ini bagaimana`, `siapa presiden indonesia`) yang tertangkap sebelum NB. Query di luar itu (`menteri`/`gubernur`/`ketua`/`direktur` dkk) dipaksa NB pilih 1 dari 10 kelasnya — nyasar ke `homepage_info` confidence **0.97**, SAMA TINGGINYA dengan confidence query legitimate terbaik (jadwal=0.97, halo=0.99) — membuktikan threshold saja tidak bisa membedakan.
+
+**Izin eksplisit training data (dibatasi ketat, TANPA retrain) — commit `5e1451e`:** audit `dataset_prepared.csv` menemukan tepat 2 baris kontaminasi (leak dari contoh EXACT_QA, cocok persis dan 0 hubungan semantik dengan intent-nya): `"siapa presiden indonesia"` berlabel `homepage_info`, `"cuaca hari ini bagaimana"` berlabel `location_info`. Dihapus HANYA 2 baris ini. `"apa kabar"` (2 baris, `greeting`) DICEK juga tapi TIDAK dihapus — itu genuinely sapaan valid (kategori sama dengan "halo"/"hai"), EXACT_QA cuma kasih gaya balasan berbeda, bukan label yang salah. **Model NB TIDAK di-retrain** (perlu izin terpisah).
+
+**Detector baru — commit `9645aff`:** fungsi `is_out_of_domain_query()` (app.py, pola sama `is_sensitive_query()`) — keyword negatif eksplisit (`presiden, menteri, gubernur, ketua, direktur, pilot, suster, dokter, guru, polisi, tentara, cuaca, resep`, sesuai daftar yang diotorisasi user) + regex pola matematika sederhana (`\d+\s*[+*/×÷]\s*\d+`, sengaja TIDAK termasuk `-` karena `normalize_text()` sudah menghapus tanda hubung untuk rentang usia seperti "10-15"). Dicek SETELAH semua detector spesifik gagal (Exact QA, Academy Knowledge, RapidFuzz, Sensitive, Layer 4 Dynamic, bare-name probe), SEBELUM NB classifier — jadi cuma query yang SUDAH gagal semua jalur legit yang bisa kena, tidak bisa menutupi routing yang benar. Respons: pesan `out_of_scope_general` yang sama seperti EXACT_QA (konsisten, bukan teks baru).
+
+**Verifikasi:** 15/16 dari 18 query audit yang sebelumnya nyasar sekarang benar (`out_of_domain_detector`); 0 collision keyword dicek dulu terhadap seluruh app.py + `academy_enhanced.json`; 0 false positive terhadap 22 kata Temuan 4 + regression suite 94 penuh (92/94 sama, 2 perubahan pre-existing dari item #27/BUG-7). Query legitimate serupa struktur ("gimana caranya jadi **model**") tetap benar (tertangkap layer lebih awal, tidak pernah sampai ke detector ini).
+
+**2 dari 18 query TIDAK tertutup** (di luar 13 keyword yang diotorisasi eksplisit, sengaja tidak ditambah tanpa izin baru): `"berapa jumlah planet di tata surya?"` masih nyasar `location_info` 0.87; `"apa ibukota jepang?"` sudah aman sejak awal (`clarification` 0.36, bukan hijack).
+
+### Temuan 4 — Exact-match shortcut kata tunggal — FIXED, commit `9cecb1a`
+
+Reuse mekanisme `KNOWLEDGE_QUERY_ALIASES`/`EXACT_QA` yang SUDAH ADA (sama seperti `"syarat"` → `registration_requirements`) — exact full-message match, dicek jauh lebih awal (~baris 3215) daripada detector Temuan 3 (~baris 3510), jadi urutan pengecekan otomatis benar tanpa kerja tambahan. Entry baru: `admin`/`kontak`/`instagram`/`wa`/`whatsapp` → `contact_admin`; `makasih`/`terimakasih`/`thanks`/`thankyou` → `gratitude` (target baru — `academy_enhanced.json` tidak punya `responses.gratitude`, tambah 1 special-case literal di `resolve_alias_knowledge()` reuse teks yang sudah dipakai `NB_INTENT_RESPONSES`, pola sama seperti `"greeting"` di fungsi yang sama); `kapan` → `schedule_info`.
+
+**"admin" → greeting (confidence 0.44, salah)** — fix otomatis sebagai efek samping alias baru, tidak perlu perubahan terpisah.
+
+**Catatan keputusan untuk "kapan"** (confidence sedang, bukan mutlak): bare "kapan" secara teknis ambigu, tapi jadwal adalah kemungkinan terbesar di domain ini, dan perilaku SEBELUMNYA sudah confidently SALAH (`location_info` 0.89) — bukan netral — jadi perubahan ini strictly lebih baik meski belum 100% pasti benar untuk semua konteks.
+
+**Verifikasi:** 10/10 kata baru benar via `static_dictionary`; re-test 4 query Temuan 3 masih benar (tidak ada konflik ordering); regression suite 92/94 sama (2 pre-existing).
+
+---
+
 ## 4. Regression Suite
 
 **File:** `chatbot_hybrid/regression_suite.py` (pertama kali commit `f9d5235`, mode `--ignore-wrapper` ditambahkan di `c44ef74`, mode `--tolerate-variant-tie` + `compare_tolerant_variants()` ditambahkan di `56563c1`).
@@ -565,6 +601,12 @@ Kalau suatu saat jumlah "BERUBAH" terhadap baseline TERBARU **lebih dari 0**, at
 26. ~~Jawaban gabungan akhir untuk 3 kombinasi `become_model_info` cuma tampilkan 1 topik~~ — **FIXED, commit `a8f4a53` (Opsi X-b).** Lihat Bagian 9 untuk detail lengkap (root cause fingerprint, fix filter variant, verifikasi). Catatan: scope fix ini baru `become_model_info.full`, belum full-scan ke field/intent lain untuk pola serupa (lihat catatan "untuk masa depan" di Bagian 9).
 27. ~~NB class `model_info` punya celah konten PERSIS SAMA dengan `registration_info` sebelum difix~~ — **FIXED, commit `7fb8d22`.** Lihat Bagian 11 untuk detail lengkap (audit routing dinamis vs statis, alias ke `client_search_model`).
 28. **DICEK — dead code terkonfirmasi, tidak ada perubahan (lihat Bagian 11).** 2 lokasi tersisa dengan pesan "hubungi admin soal biaya" hardcoded (`app.py` ~3873, ~4062) dikonfirmasi via runtime line-tracing 100% unreachable (0 baris tereksekusi dari 114 query uji) — sesuai rencana, TIDAK diubah.
+
+### Backlog dari Bagian 12 (Temuan sesi testing manual, sesi ini)
+
+29. **`"berapa jumlah planet di tata surya?"` masih nyasar `location_info`** (confidence 0.87) — di luar 13 keyword out-of-domain yang diotorisasi eksplisit untuk Temuan 3, sengaja tidak ditambah tanpa izin baru.
+30. **Multi-intent case masih hijack**: `"saya mau join jadi pilot, gimana caranya dan benefit ikut ini apa?"` → `intents=['registration_steps','benefit_info']` confidence 0.96, topik "pilot" tetap dianggap valid untuk registrasi academy modeling. Root cause SAMA dengan Temuan 3 (tidak ada out-of-domain check di jalur itu), tapi jalur BEDA — `detect_all_topic_intents()`/`handle_multi_intent()` adalah Layer 1 (dicek JAUH lebih awal, sebelum NB bahkan sebelum layer-layer lain), sedangkan detector `is_out_of_domain_query()` (Bagian 12, commit `9645aff`) sengaja diposisikan tepat sebelum NB classifier (jalur single-intent) sesuai scope "18 query" yang diotorisasi eksplisit — TIDAK melindungi jalur multi-intent sama sekali. Perlu keputusan/izin terpisah kalau mau ditutup juga (kemungkinan perlu memanggil `is_out_of_domain_query()` juga di dalam `detect_all_topic_intents()`/`is_multi_intent_query()`, tapi itu menyentuh detektor yang dipakai lebih luas — perlu audit dampak tersendiri).
+31. **"kapan" → `schedule_info` (exact-match, Bagian 12, commit `9cecb1a`)** — keputusan confidence-sedang, bukan risk-free (bare "kapan" secara teknis ambigu, tapi perilaku SEBELUMNYA sudah confidently salah ke `location_info` 0.89 sehingga perubahan ini strictly lebih baik). Dicatat untuk evaluasi ulang kalau ada laporan salah-tembak di kemudian hari.
 
 ### Backlog dari Bagian 8 (Admin Panel Laravel, sesi ini)
 
