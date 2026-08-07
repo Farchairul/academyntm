@@ -472,6 +472,21 @@ Fix 1 (`b2afc16`) dan Fix 2 (`ad5345a`) SUDAH selesai dan diverifikasi (lihat de
 
 ---
 
+## Bagian 11 (sesi ini) — Item #27, #28, BUG-7: audit + fix + verifikasi
+
+Batch dieksekusi langsung (audit → fix → verifikasi → commit per item, tanpa checkpoint tambahan, sesuai instruksi user). **BUG-8 sengaja TIDAK disentuh sama sekali di batch ini** — tetap DITAHAN di backlog (lihat §5).
+
+**Item #27 — NB class `model_info` gap konten — FIXED, commit `7fb8d22`.**
+Root cause: sama seperti `registration_info` sebelum item #20 — `model_info` tidak ada di `knowledge_fields`/`responses`/`DEFAULT_ALIAS_MAP`, jadi selalu fallback generik. Audit dulu (bukan asumsi): dikonfirmasi Layer 4 dinamis (`is_model_count/list/status/recommendation_query`) sudah ada dan berjalan SEBELUM NB classifier di `chat()` — query yang akhirnya mendarat di NB class `model_info` sudah gagal semua detector dinamis lebih dulu, jadi alias statis aman diterapkan tanpa menutupi fitur dinamis (dijamin oleh urutan pipeline, bukan kebetulan). Fix: 1 baris alias `"model_info": "client_search_model"` di `DEFAULT_ALIAS_MAP` (`knowledge_retriever.py`) — reuse konten yang SUDAH ADA di `academy_enhanced.json` (`client_search_model`, sebelumnya tidak pernah tersambung ke routing produksi), tidak menulis konten baru. Verifikasi: query vague ("ada model apa aja sih", "gimana caranya lihat model", dst) sekarang dapat jawaban nyata; 4 query dinamis (count/list/status/recommendation) tetap benar lewat DB (verifikasi negatif — tidak ke-alias). Regression suite 93/94 sama, 1 perubahan yang memang disengaja fix ini.
+
+**Item #28 — 2 lokasi hardcoded biaya (`app.py` ~3873, ~4062) — DICEK, DEAD CODE TERKONFIRMASI, TIDAK ADA PERUBAHAN.**
+Dikonfirmasi via runtime line-tracing (`sys.settrace`) terhadap 114 query (94 regression suite + 20 probe yang sengaja dirancang memicu keyword lokal unik blok ini, mis. "transfer"/"kartu kredit"/"endorsement"/"reservasi" yang TIDAK ada di `is_sensitive_query()`'s list yang lebih sempit dan sudah reachable) — **0 baris tereksekusi** di kedua range baris tersebut. Sesuai instruksi, TIDAK diubah.
+
+**BUG-7 — typo "romaja"→"remaja" — FIXED, commit `dfdb239`.**
+Root cause 2 lapis (sesuai dugaan backlog lama, kini dikonfirmasi & diperbaiki): `DOMAIN_VOCAB` tidak punya "remaja"/"anak"/"kids"/"teens" sama sekali, DAN typo umum kata-kata ini skornya di bawah `TYPO_CORRECTION_THRESHOLD=88` (`QRatio("romaja","remaja")=83.33`, turun sampai 75 untuk "anka"/"kidz"). Audit sebelum fix: simulasi turun threshold global (perlu ~67-75 untuk menangkap semua varian typo ke-4 kata) TERBUKTI TIDAK aman — 38 false positive pada kata sehari-hari umum ("sama"→"saya", "makasih"→"kasih") + 54 kata domain saling tertukar ("harga"→"hari", "bisa"→"biaya"). Fix: threshold global TETAP 88 (tidak diubah); tambah 4 kata ke `DOMAIN_VOCAB` (diverifikasi 0 dampak ke koreksi kata lain pada threshold 88 yang sama) + `TYPO_WHITELIST` baru (exact-match tertutup) untuk varian umum termasuk "romaja". Verifikasi: `/chat` asli untuk "ada model romaja gak" sekarang benar balik 13 model kategori remaja/teens dari database (sebelumnya "model 'romaja gak' tidak ditemukan"). Regression suite 92/94 sama, 2 perubahan disengaja (fix ini + item #27 yang sudah commit lebih dulu).
+
+---
+
 ## 4. Regression Suite
 
 **File:** `chatbot_hybrid/regression_suite.py` (pertama kali commit `f9d5235`, mode `--ignore-wrapper` ditambahkan di `c44ef74`, mode `--tolerate-variant-tie` + `compare_tolerant_variants()` ditambahkan di `56563c1`).
@@ -519,7 +534,7 @@ Kalau suatu saat jumlah "BERUBAH" terhadap baseline TERBARU **lebih dari 0**, at
 
 ## 5. Backlog terbuka (belum dikerjakan)
 
-1. **BUG-7 lapis 2** — typo tolerance "romaja"→"remaja" tetap gagal walau kosakata sudah ditambahkan ke `DOMAIN_VOCAB` (`modules/typo_corrector.py`), karena `QRatio("romaja","remaja") = 83.33` di bawah `TYPO_CORRECTION_THRESHOLD = 88`. Perlu keputusan: turunkan threshold (butuh uji efek-samping menyeluruh, sama ketatnya dengan BUG-5) atau ganti mekanisme jadi daftar pasangan-typo eksplisit. **DITAHAN sengaja di sesi ini** (keputusan eksplisit user, batch item #19/#20/#26/#15) — belum diaudit ulang, masih backlog.
+1. ~~BUG-7 lapis 2 — typo tolerance "romaja"→"remaja"~~ — **FIXED, commit `dfdb239`.** Lihat Bagian 11 untuk detail lengkap (audit threshold + whitelist eksplisit).
 2. **BUG-8** — rekomendasi model berdasar tema (mis. "hijab", "tema laut") tidak difilter sama sekali, `handle_model_recommendation()` cuma ubah kalimat pembuka tanpa filter nyata. Butuh keputusan bisnis (apakah fitur tema perlu dibangun, atau cukup jujurkan ke user bahwa tema belum didukung). **DITAHAN sengaja di sesi ini** (sama seperti BUG-7) — belum diaudit ulang, masih backlog, audit-only kalau dikerjakan (butuh keputusan bisnis, bukan cuma teknis).
 3. ~~5 entry `REFERENCE_MAP`... `di sana`, `disana`, `yang tadi`, `yang tersebut`, `tadi`~~ — **FIXED Bagian 5 (C1), commit `f320d10`.**
 4. ~~Dead-code entry `"info itu"` di `REFERENCE_MAP`~~ — **FIXED Bagian 5 (C2), commit `1901d85`.**
@@ -548,8 +563,8 @@ Kalau suatu saat jumlah "BERUBAH" terhadap baseline TERBARU **lebih dari 0**, at
 
 25. ~~5 kasus hijack `_score_field()` yang tidak tertutup fix Opsi 3~~ — **FIXED, commit `5c4cf13` (Opsi 1).** Lihat Bagian 9 untuk detail lengkap.
 26. ~~Jawaban gabungan akhir untuk 3 kombinasi `become_model_info` cuma tampilkan 1 topik~~ — **FIXED, commit `a8f4a53` (Opsi X-b).** Lihat Bagian 9 untuk detail lengkap (root cause fingerprint, fix filter variant, verifikasi). Catatan: scope fix ini baru `become_model_info.full`, belum full-scan ke field/intent lain untuk pola serupa (lihat catatan "untuk masa depan" di Bagian 9).
-27. **BARU (ditemukan saat audit item #20, belum diperbaiki) — NB class `model_info` punya celah konten PERSIS SAMA dengan `registration_info` sebelum difix.** `select_knowledge_answer(query, "model_info", ...)` dikonfirmasi selalu balik jawaban fallback generik ("informasi belum tersedia") — `model_info` juga tidak ada di `knowledge_fields`/`responses`/`DEFAULT_ALIAS_MAP`, dan juga di-skip paksa ke `"unknown"` di 2 lokasi fallback dict NB (`app.py` ~3531 dan ~4161, sama seperti `registration_info` dulu). BEDA dengan `registration_info`: `model_info` mungkin memang dimaksudkan untuk diarahkan ke jalur dinamis (`model_count`/`model_list`/`model_status`/`model_recommendation`, yang query real-time ke DB), bukan konten statis — perlu audit terpisah untuk pastikan alias mana yang tepat (atau memang sengaja dibiarkan kosong karena topiknya terlalu luas untuk 1 jawaban statis). Belum diaudit lebih lanjut, TIDAK diperbaiki di batch ini (di luar scope yang disetujui).
-28. **BARU (ditemukan saat audit item #15, belum ditriase) — 2 lokasi tersisa dengan pesan "hubungi admin soal biaya" hardcoded** (`app.py` ~3873, ~4062) yang BELUM dicek reachability/mekanisme trigger-nya (beda dari `is_sensitive_query()`, pakai list keyword lokal sendiri). Di luar scope fix item #15 (Opsi B, cuma 3 lokasi yang genuinely terhubung ke `is_sensitive_query()`). Perlu audit terpisah kalau mau diseragamkan juga.
+27. ~~NB class `model_info` punya celah konten PERSIS SAMA dengan `registration_info` sebelum difix~~ — **FIXED, commit `7fb8d22`.** Lihat Bagian 11 untuk detail lengkap (audit routing dinamis vs statis, alias ke `client_search_model`).
+28. **DICEK — dead code terkonfirmasi, tidak ada perubahan (lihat Bagian 11).** 2 lokasi tersisa dengan pesan "hubungi admin soal biaya" hardcoded (`app.py` ~3873, ~4062) dikonfirmasi via runtime line-tracing 100% unreachable (0 baris tereksekusi dari 114 query uji) — sesuai rencana, TIDAK diubah.
 
 ### Backlog dari Bagian 8 (Admin Panel Laravel, sesi ini)
 
