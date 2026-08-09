@@ -460,9 +460,11 @@ User menemukan 2 masalah di halaman admin `/admin/chatbot-management`:
 - Regression suite tidak dijalankan ulang untuk Fix 2 (tidak menyentuh kode Python NLU/retrieval sama sekali — murni Laravel routes/controller/job/Blade+JS + 4 string i18n baru); `php artisan test`/`php -l` dipakai untuk verifikasi sintaks PHP, Blade compile check (`blade.compiler->compileString()`), dan Node `--check` untuk sintaks JS yang diekstrak dari file blade.
 
 ### Cara pakai Admin Panel (referensi cepat, untuk sesi baru)
-1. Pastikan queue worker jalan dulu (`php artisan queue:listen` atau `start_queue_chatbot.bat`) SEBELUM klik Sync & Retrain AI
-2. Sync & Retrain AI = training model (async, lewat queue) — SAAT INI tidak ada notifikasi selesai di UI (lihat Masalah 2 di atas)
-3. Run Evaluation = ukur performa model aktif (sync, instan) — SAAT INI bisa gagal karena race condition kalau dijalankan berdekatan dengan training (lihat Masalah 1 di atas)
+**Update Bagian 13**: `queue:listen` sekarang WAJIB untuk KEDUA tombol (Sync & Retrain AI DAN Run Evaluation) — keduanya jalan async lewat queue `chatbot-training` yang sama sejak Bagian 13. Poin 2-3 di bawah ini historis (kondisi SEBELUM Bagian 10 Fix 1/2 dan Bagian 13), dipertahankan sebagai arsip.
+
+1. Pastikan queue worker jalan dulu (`php artisan queue:listen` atau `start_queue_chatbot.bat`) SEBELUM klik Sync & Retrain AI **ATAU Run Evaluation** (sejak Bagian 13, sebelumnya cuma untuk training).
+2. ~~Sync & Retrain AI = training model (async, lewat queue) — SAAT INI tidak ada notifikasi selesai di UI~~ — **FIXED Bagian 10 Fix 2, commit `ad5345a`**: notifikasi + akurasi muncul otomatis begitu selesai.
+3. ~~Run Evaluation = ukur performa model aktif (sync, instan) — SAAT INI bisa gagal karena race condition~~ — **FIXED Bagian 10 Fix 1 (`b2afc16`, atomic write) DAN Bagian 13 (`2650ed5`, sekarang async lewat queue juga)**: race condition file model sudah tertutup Fix 1; root cause crash WinError 10106 yang jauh lebih sering (Temuan 1/Bagian 12-13) tertutup lewat migrasi ke queue job. Sekarang async (dispatch+poll), bukan lagi sync/instan.
 4. Evaluation Report vs Activity Report = beda fungsi (metrik model vs riwayat chat), BUKAN redundan
 5. Training Mode/Primary Action card = teks statis (bukan data live)
 6. Chatbot Service/Top Intent card = data live
@@ -491,10 +493,10 @@ Root cause 2 lapis (sesuai dugaan backlog lama, kini dikonfirmasi & diperbaiki):
 
 **Konteks:** user melakukan testing manual lewat browser (`CHATBOT_DEBUG=true` aktif sementara) sambil memantau terminal Flask + Laravel + `laravel.log` secara live, menemukan 4 temuan baru. Root cause masing-masing dikonfirmasi via eksekusi nyata sebelum fix apa pun diterapkan; Temuan 1 & 3 melalui putaran audit-dulu → izin eksplisit → eksekusi.
 
-### Temuan 1 — Run Evaluation gagal 1x (asyncio/_overlapped) — OBSERVASI, BUKAN BUG AKTIF, TIDAK ADA FIX KODE
+### Temuan 1 — Run Evaluation gagal 1x (asyncio/_overlapped) — kesimpulan awal SALAH, root cause asli & fix final di Bagian 13
 User melaporkan 1x kegagalan "Run Evaluation" dengan traceback terpotong menunjuk `asyncio/__init__.py` baris 43 (`from .windows_events import *`, saat memuat native extension `_overlapped`/`_winapi`) — persis di titik yang sama seperti isu `os.replace()` Windows-native yang ditemukan di Bagian 10 Fix 1. Audit menyeluruh: command PERSIS yang dipakai `evaluationPythonCommands()` (Laravel) dijalankan manual berkali-kali (1x solo + stress test 15x concurrent, 3 proses × 5 ronde) — **SEMUA sukses, exit 0, 0 crash**. Tidak ada file shadowing stdlib (`asyncio.py`/`queue.py`), Flask dan `evaluation.py` memakai Python environment yang PERSIS SAMA (`py -3 app.py || python app.py` di `start_all.bat`), versi joblib 1.4.2 + scikit-learn 1.5.1 + Python 3.12.5 saling kompatibel, `_overlapped.pyd` utuh, disk cukup, Windows Defender real-time protection OFF.
 
-**Kesimpulan (diterima user): kemungkinan besar gangguan Windows-level sesaat, bukan bug kode — tidak reproducible.** Sengaja TIDAK ada perubahan kode. Catatan untuk masa depan: kalau terulang, catat waktu persis kejadian untuk dicocokkan dengan log Flask reloader (dugaan: bertabrakan dengan restart reloader yang JUGA memuat TensorFlow/sklearn berat di waktu yang sama, memperbesar peluang gangguan resource sesaat).
+**Kesimpulan awal (diterima user saat itu): "kemungkinan besar gangguan Windows-level sesaat, bukan bug kode — tidak reproducible."** — **TERBUKTI SALAH** setelah kejadian terulang 2x lagi (total 3x). Root cause SEBENARNYA (ditemukan lewat reproduksi live saat verifikasi Fix 1+2 di bawah) dan fix final ada di **Bagian 13**.
 
 ### Temuan 2 — "kontak" salah dikoreksi jadi "kontrak" — FIXED, commit `1264f27`
 `QRatio("kontak","kontrak")=92.3` (di atas threshold 88) — "kontak" simply tidak ada di `DOMAIN_VOCAB` (bukan dari `TYPO_WHITELIST` BUG-7). Audit sistemik (kata dari keyword list app.py + kata umum sehari-hari) menemukan 5 kasus tambahan pola sama: `models→model`, `mode→model`, `small→mall`, `teen→teens`, `kami→kamis`. Fix: tambah keenam kata ke `DOMAIN_VOCAB`. 0 dampak baru ke koreksi lain (diverifikasi), regression suite 92/94 sama (2 sisanya pre-existing).
@@ -520,6 +522,58 @@ Reuse mekanisme `KNOWLEDGE_QUERY_ALIASES`/`EXACT_QA` yang SUDAH ADA (sama sepert
 **Catatan keputusan untuk "kapan"** (confidence sedang, bukan mutlak): bare "kapan" secara teknis ambigu, tapi jadwal adalah kemungkinan terbesar di domain ini, dan perilaku SEBELUMNYA sudah confidently SALAH (`location_info` 0.89) — bukan netral — jadi perubahan ini strictly lebih baik meski belum 100% pasti benar untuk semua konteks.
 
 **Verifikasi:** 10/10 kata baru benar via `static_dictionary`; re-test 4 query Temuan 3 masih benar (tidak ada konflik ordering); regression suite 92/94 sama (2 pre-existing).
+
+---
+
+## Bagian 13 (sesi ini) — Run Evaluation crash: root cause final & fix arsitektur
+
+Kelanjutan Temuan 1 (Bagian 12) setelah crash terulang ke-2 dan ke-3 kalinya — kesimpulan "transient, tidak reproducible" di Bagian 12 **terbukti salah**.
+
+### Mitigasi awal (retry + lock) — commit `10cee44` + `2650ed5`
+
+Sebelum root cause asli ketemu, 2 mitigasi jaring-pengaman diterapkan dulu di `runEvaluation()`:
+- **Retry** (commit `10cee44`): 1x retry (2 percobaan) per command kandidat, jeda 1.5 detik, HANYA kalau exit code gagal DAN output mengandung `asyncio` + (`_overlapped` atau `_winapi`) — tidak memicu untuk kegagalan evaluasi biasa. Diverifikasi deterministik pakai `Process::fake()`: skenario asyncio → tepat 2 invocation (retry kepicu); skenario gagal generik → tepat 4 invocation (sejumlah command kandidat, TIDAK dobel).
+- **Lock** (awalnya `EVAL_LOCK_KEY` di controller, lalu dipindah jadi `ProcessChatbotEvaluation::LOCK_KEY` di Bagian 13): `Cache::has()` sebelum jalan, `try/finally` supaya lock selalu lepas (sukses/gagal/exception).
+
+### Root cause final — ditemukan lewat reproduksi LIVE, bukan cuma teori
+
+Saat verifikasi end-to-end "Run Evaluation normal 1x lewat UI" untuk retry+lock di atas, crash asli TERTANGKAP LANGSUNG, 2x berturut-turut, dengan pesan lengkap yang sebelumnya terpotong:
+
+```
+OSError: [WinError 10106] The requested service provider could not be loaded or initialized
+```
+
+(WSAEPROVIDERFAILEDINIT — kegagalan inisialisasi Winsock service provider.)
+
+**Hipotesis diuji & dikonfirmasi empiris (bukan cuma penalaran arsitektur):**
+
+| Cara spawn command yang PERSIS SAMA | Hasil |
+|---|---|
+| Klik UI asli (`php artisan serve` menangani request, spawn dari DALAM handler) | **3/3 GAGAL** — WinError 10106 konsisten |
+| `php artisan tinker` (CLI terpisah), `php artisan serve` TIDAK jalan | 5/5 sukses |
+| `php artisan tinker`, SAAT `php artisan serve` AKTIF jalan bersamaan (tapi tidak lewat dia) | 5/5 sukses |
+
+**Kesimpulan:** bukan `serve` sekadar hidup yang jadi masalah — spesifik proses Python di-spawn **dari dalam** proses `serve` yang sedang menangani request itu sendiri yang bermasalah (kelemahan dikenal PHP built-in dev server di Windows soal warisan handle/socket, BUKAN server produksi seperti Apache/XAMPP). `train()`/`ProcessChatbotTraining` TIDAK PERNAH kena ini karena kerja Python-nya cuma `Http::post()` ke Flask yang SUDAH lama hidup, dipanggil dari `php artisan queue:listen` (proses CLI terpisah) — tidak pernah spawn interpreter baru dari dalam request handler `serve` sama sekali.
+
+### Fix arsitektur — commit `2650ed5`
+
+`runEvaluation()` dipindah mengikuti pola PERSIS `train()`/`ProcessChatbotTraining`:
+- **Job baru `ProcessChatbotEvaluation`** (`ShouldQueue`+`ShouldBeUnique`+`WithoutOverlapping`, `LOCK_KEY`/`RESULT_KEY`) — isi `handle()` adalah logic `Process::run()`+retry+parsing hasil yang dipindah VERBATIM dari `runEvaluation()` (cuma output diganti dari `response()->json()` jadi `Cache::put(RESULT_KEY,...)`, logic evaluasi sendiri tidak diubah). Dispatch ke queue `chatbot-training` yang SAMA dengan training (1 worker, tidak perlu proses/terminal baru).
+- `evaluationPythonCommands()`/`loadEvaluationResult()` di `ChatbotController` diubah `private`→`public static` (keduanya stateless) supaya job bisa panggil tanpa duplikasi logic.
+- `runEvaluation()` sekarang cuma cek lock + dispatch + return 202. Endpoint baru `GET /admin/chatbot-evaluation/status` (`evaluationStatus()`) meniru `trainStatus()`.
+- **Penyesuaian penting** (dikonfirmasi lewat klarifikasi sebelum implementasi): karena evaluation & training BERBAGI queue yang sama, job evaluation yang `queued` lama BISA jadi karena training sedang diproses duluan (wajar, worker sibuk) — BUKAN berarti worker mati. `evaluationStatus()` cek `ProcessChatbotTraining::LOCK_KEY` untuk membedakan: `blocked_by_training` (training aktif bersamaan, wajar) vs `stuck_in_queue` (queued >20 detik TANPA training aktif, kemungkinan `queue:listen` mati).
+- Frontend: `runEvaluation()` dispatch+poll (pola sama `pollTrainingStatus()`/`onTrainingFinished()`, Bagian 10 Fix 2), pesan berbeda untuk `blocked_by_training` vs `stuck_in_queue` vs timeout akhir (~2 menit).
+
+### Verifikasi (13 poin, semua lewat `php artisan serve` + `queue:listen` aktif bersamaan — kondisi nyata)
+
+1. **5/5 Run Evaluation via UI asli sukses, 0 WinError 10106** (`laravel.log`: 5× "Evaluasi model selesai", 0× "WinError 10106") — dibanding 3/3 gagal sebelum fix.
+2. **Lock menolak request bersamaan nyata**: 2 request nyaris simultan (klik + `fetch()` langsung dari console browser, bukan simulasi) → request kedua dapat `409 evaluation_in_progress`; log konfirmasi cuma 1 job yang benar-benar jalan.
+3. **`queue:listen` dimatikan**: UI tampilkan *"Evaluation has been queued for over 20 seconds..."* (bukan macet diam-diam), dikonfirmasi via `evaluationStatus()` langsung: `stuck_in_queue:true`. `queue:listen` dinyalakan lagi → job yang tertunda otomatis lanjut diproses dan selesai normal (tidak nyangkut).
+4. **Regression suite 94 query**: 92/94 sama, 2 perubahan pre-existing (item #27/BUG-7) — 0 dampak ke chatbot (perubahan murni sisi admin panel Laravel).
+5. **`blocked_by_training` skenario nyata**: dispatch training + evaluation nyaris simultan (`fetch()` langsung) → `evaluationStatus()` balas `blocked_by_training:true, stuck_in_queue:false` (BUKAN salah jadi "worker mati").
+6. **Evaluation lanjut otomatis setelah training selesai**: ditelusuri lewat `laravel.log` — training dispatch+selesai `19:49:13-14`, evaluation yang tadi mengantri otomatis lanjut jalan dan selesai `19:49:27`, tanpa intervensi manual.
+
+**Catatan operasional baru**: "Run Evaluation" sekarang JUGA butuh `queue:listen` aktif, sama seperti "Sync & Retrain AI" — kalau `queue:listen` mati, evaluasi akan terlihat "queued" terus (dengan pesan jelas, bukan macet diam-diam) sampai worker dinyalakan.
 
 ---
 
