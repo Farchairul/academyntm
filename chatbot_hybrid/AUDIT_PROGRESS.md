@@ -705,6 +705,8 @@ Sementara query legitimate yang skornya rendah (0.26-0.28) adalah query soal `mo
 - **JANGAN coba pendekatan "domain-relevance floor via lexical/fuzzy scoring" lagi di masa depan** tanpa scoring SEMANTIK (embedding, bukan token/fuzzy overlap) — investasi jauh lebih besar (dependency baru, kemungkinan butuh model embedding), di luar scope proyek skripsi ini kecuali ada kebutuhan yang benar-benar mendesak.
 - Efek samping ke ask-back kategori model (Fix 2 di atas) TIDAK relevan lagi karena Tahap B tidak jadi diimplementasikan — tapi utk referensi: seandainya diimplementasikan, domain-floor akan ditaruh di posisi `is_out_of_domain_query` sekarang (SETELAH Layer 4 Dynamic Query), jadi "ada model apa aja" tidak akan pernah sampai ke situ (sudah keburu ditangkap `is_model_list_query()` + ask-back duluan).
 
+**Known limitation baru yang ketahuan selama penutupan Tahap B (dicatat, TIDAK dikerjakan sekarang — backlog terpisah):** `OUT_OF_DOMAIN_KEYWORDS` sejauh ini cuma mencakup kategori **PROFESI** (`presiden`, `menteri`, `gubernur`, `ketua`, `direktur`, `pilot`, `suster`, `dokter`, `guru`, `polisi`, `tentara`) + `cuaca`/`resep`. Kategori **TEMPAT/BISNIS lain** (mis. `bengkel`, `salon`, `warung`, `bengkel las`, `toko`, dst — pertanyaan bergaya "cara buka X"/"syarat buka X" untuk bisnis tidak terkait modeling) BELUM tercakup sama sekali. Karena blacklist ini murni reaktif (ditambah begitu ada laporan/temuan konkret), kata di luar kategori profesi berpotensi lolos sampai ada bukti nyata yang melaporkannya — sama seperti pola Temuan 3 & Bug C Tahap A sebelumnya, bukan kegagalan baru, cuma cakupan yang belum diuji untuk kategori ini.
+
 ---
 
 ## 4. Regression Suite
