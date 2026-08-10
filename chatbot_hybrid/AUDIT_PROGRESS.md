@@ -707,6 +707,33 @@ Sementara query legitimate yang skornya rendah (0.26-0.28) adalah query soal `mo
 
 **Known limitation baru yang ketahuan selama penutupan Tahap B (dicatat, TIDAK dikerjakan sekarang — backlog terpisah):** `OUT_OF_DOMAIN_KEYWORDS` sejauh ini cuma mencakup kategori **PROFESI** (`presiden`, `menteri`, `gubernur`, `ketua`, `direktur`, `pilot`, `suster`, `dokter`, `guru`, `polisi`, `tentara`) + `cuaca`/`resep`. Kategori **TEMPAT/BISNIS lain** (mis. `bengkel`, `salon`, `warung`, `bengkel las`, `toko`, dst — pertanyaan bergaya "cara buka X"/"syarat buka X" untuk bisnis tidak terkait modeling) BELUM tercakup sama sekali. Karena blacklist ini murni reaktif (ditambah begitu ada laporan/temuan konkret), kata di luar kategori profesi berpotensi lolos sampai ada bukti nyata yang melaporkannya — sama seperti pola Temuan 3 & Bug C Tahap A sebelumnya, bukan kegagalan baru, cuma cakupan yang belum diuji untuk kategori ini.
 
+### BUG-8 (sesi ini) — filter tema rekomendasi model: 9 tema existing + 24 tema baru, phrase-priority matching
+
+**Root cause:** `handle_model_recommendation()` (handler AKTIF, Layer 4 Dynamic Query) tidak pernah memakai tema sebagai kriteria apapun — cuma 4 kondisi hardcoded (`"anak"+"laut"`, `"anak"+"remaja"`, `"anak"`, `"remaja"`) untuk teks intro; tema lain (termasuk "tema laut" TANPA "anak", atau tema di luar itu) jatuh ke teks generik + shortlist tidak difilter tema sama sekali. Dibuktikan konkret: `handle_model_recommendation("...tema laut")` dan `handle_model_recommendation("...tema fiksi")` menghasilkan reply **IDENTIK** sebelum fix.
+
+**Aset reusable yang ditemukan tidak terpakai:** `detect_recommendation_theme()` + `model_recommendation_responses` (9 tema: `kids_teens`, `sea_beach`, `fashion_show`, `formal`, `catalog_kids`, `beauty`, `casual`, `brand`, `shortlist`) sudah lengkap sejak lama tapi cuma dipanggil di kode fallback ("Secondary safety net") yang tidak pernah tereksekusi untuk `model_recommendation` (sudah kalah duluan oleh handler aktif). Reuse langsung, tidak bikin mekanisme baru.
+
+**24 tema baru ditambahkan** (total 33 tema didukung): `sporty`, `wedding`, `traditional`, `luxury`, `street`, `korean`, `summer`, `swimwear`, `hijab`, `ecommerce`, `vintage`, `party`, `maternity`, `graduation`, `corporate`, `editorial`, `music_video`, `minimalist`, `school`, `teen_style`, `casual_daily`, `sportwear_premium`, `campaign_print`, `kids_fashion`. Teks tiap tema ditulis dengan **struktur kalimat bervariasi** (bukan template search-replace 1 pola dengan 3 kata diganti) — permintaan eksplisit setelah draft pertama ditolak karena berisiko sama seperti masalah scoring di Bug A/Tahap B (struktur kalimat yang nyaris identik antar variant rawan salah dibedakan `select_best_variant()`).
+
+**Pola desain baru — phrase-priority matching** (`_THEME_PHRASE_PRIORITY`, precompute sekali saat modul load): frasa 2+ kata dicek DULU (terpanjang ke terpendek), baru kata tunggal, semua pakai **word-boundary wajib** (`\bfrasa\b`). Ditemukan 5 tumpang tindih kata kunci sebelum implementasi (bukan setelah): `casual` vs `casual harian`/`casual_daily`, `formal` vs `formal kerja`/`corporate`, `campaign`/`brand` vs `campaign_print`, `katalog` vs `katalog online`/`ecommerce`, `sport` vs `sportwear`/`sportwear_premium` — semua resolve otomatis lewat pola ini, tanpa perlu urutkan manual per-pasangan dan tahan untuk tema tambahan di masa depan. Kombinasi khusus `anak`+`remaja` (untuk `kids_teens`/`sea_beach`) tetap jadi pengecekan PALING AWAL seperti sebelumnya, tidak diubah.
+
+**4 skenario ditangani** di `handle_model_recommendation()`:
+1. Tema tidak disebut sama sekali → perilaku lama (`filter_desc` kalau ada filter kategori/kota, atau teks generik).
+2. Tema dikenal (salah satu dari 33) → teks tema lengkap dari `model_recommendation_responses`, disisipi nama model asli dari shortlist kalau ada (bukan digabung dengan penutup lama "Admin kami siap membantu..." lagi karena teks tema sudah lengkap dengan penutup sendiri).
+3. Tema disebut (`"tema X"`) tapi X tidak dikenal DAN tidak kena blacklist (mis. `"tema vintage2000"`) → tetap fallback seperti skenario 1, TIDAK ditolak.
+4. Tema disebut, X kena `OUT_OF_DOMAIN_KEYWORDS` (reuse Bug C Tahap A, bukan blacklist baru) → diarahkan ke respons out-of-domain yang sudah ada.
+
+**2 bug ditemukan+diperbaiki SAAT verifikasi** (bukan lolos ke commit — bukti kenapa verifikasi wajib, bukan cukup baca kode): (a) kata "sporty" lupa dimasukkan sebagai kata kunci temanya sendiri (cuma "olahraga"/"sport"/"atletik"/"activewear"); (b) `"campaign brand"` sebagai trigger `campaign_print` ternyata terlalu generik — nyaris sama dengan cara natural bilang "campaign" untuk brand apapun, jadi malah mencuri dari tema `brand` biasa (`"model untuk campaign brand kami"` salah kena `campaign_print`, seharusnya `brand`) — dihapus dari trigger, `campaign_print` tetap bisa dipicu lewat `"iklan cetak"`/`"billboard"` yang sudah cukup spesifik. Juga: `"remaja"` SENGAJA TIDAK dipakai sebagai trigger bare `teen_style` (meski awalnya diusulkan) karena bentrok dengan perilaku lama `"model remaja"` yang harus tetap valid sebagai query kategori biasa, bukan tema baru.
+
+**Verifikasi:**
+- Semua 33 tema (9 lama + 24 baru), masing-masing 1 query — semua dapat teks tema yang tepat (bukan generik lagi).
+- 5 pasangan overlap yang diidentifikasi di atas — phrase-priority terbukti memilih tema yang tepat sesuai frasa yang disebut.
+- Word-boundary: `"saya cari model buat produk sportwear"` → `sportwear_premium` (BUKAN `sporty`) — terbukti bekerja.
+- Tema tidak dikenal tapi wajar (`"tema vintage2000"`, `"tema alien retro futuristik"`) → tetap fallback, TIDAK ditolak.
+- Tema kena blacklist (`"tema dokter"`, `"tema pilot"`) → diarahkan ke respons out-of-domain (`source=out_of_domain_detector`).
+- Regression suite 94 query, diisolasi before/after (MySQL+Laravel aktif): **87 sama / 7 berubah** — 2 di antaranya pre-existing (anomali lama, tidak terkait), **5 terkait BUG-8**: 3 adalah PEMBUKTIAN fix bekerja (`"rekomendasi model untuk tema laut"` dan `"tolong rekomendasikan model hijab"` sekarang dapat teks tema yang benar alih-alih generik; `"cari model untuk produk anak"` dapat teks `catalog_kids` yang lebih spesifik), 2 sisanya (`"saya butuh model remaja"`, `"rekomendasi model remaja"`) wording berubah (dari frasa hardcoded lama ke frasa berbasis `filter_desc`) tapi info & intent & source & daftar model yang ditampilkan tidak berubah — konsekuensi dari menghapus logic hardcoded lama sesuai rencana yang disetujui ("gantikan logic intro hardcoded 4-kondisi"), dilaporkan transparan ke user dan diterima.
+- Commit: `8414162`.
+
 ---
 
 ## 4. Regression Suite
