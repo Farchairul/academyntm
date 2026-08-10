@@ -608,6 +608,23 @@ Kalimat yang genuinely mengandung kata "kelas" tapi maksudnya BUKAN tanya jadwal
   - Kondisi DB hidup (MySQL `xampp/mysql_start.bat` + `php artisan serve` dinyalakan khusus untuk verifikasi ini): **92 sama / 2 berubah** — 2 sisanya (`"usia berapa saja model yang terdaftar"` dan `"ada model romaja gak"`) dikonfirmasi PRE-EXISTING lewat isolasi before/after yang sama (identik dengan/tanpa fix Bagian 1), tidak terkait perubahan ini.
 - **0 regresi tak terduga** ke 94-query suite dari seluruh rangkaian fix Bagian 1.
 
+### Bug A (sesi ini) — varian jawaban "kelebihan/keunggulan" academy, terpisah dari framing "manfaat"
+
+`is_benefit_query()` (app.py) sudah lama menyamakan kata "kelebihan"/"keunggulan" dengan "manfaat"/"keuntungan" sebagai alias satu intent (`benefits_joining`) — itu SUDAH BENAR untuk routing intent. Masalahnya di KONTEN: ketiga varian jawaban `benefits_joining` yang ada semuanya berframing "manfaat pribadi ikut" (pelatihan, portofolio, kepercayaan diri), tidak ada yang berframing "apa yang membedakan/unggul dibanding tempat lain" — jadi "kelebihan academy ini apa?" (pertanyaan gaya diferensiasi) dan "apa manfaat ikut academy ini?" (pertanyaan gaya manfaat pribadi) dijawab dengan konten yang sama.
+
+**Fix:** tambah 1 varian baru (bukan mengganti yang lama) di `academy_enhanced.json` → `responses.benefits_joining.id`:
+
+> "Kelebihan dan keunggulan academy ini dibanding tempat lain ada pada program pelatihan yang terstruktur serta bimbingan langsung dari coach berpengalaman di industri modeling, sehingga banyak yang pilih tempat ini untuk membangun portofolio dan berkembang secara profesional dengan jalur yang jelas."
+
+Kata "academy ini", "keunggulan", dan "pilih" sengaja ditulis literal (bukan disinonimkan) supaya `score_query_similarity()` (token+fuzzy overlap di `knowledge_retriever.py`) bisa membedakan varian ini dari varian manfaat lama untuk query bergaya "kelebihan/keunggulan/kenapa pilih" — proses drafting melalui 4 iterasi kata (draft awal → tweak "academy ini" → tambah "keunggulan"/"pilih" → kurangi pengulangan) sebelum menang jelas di 4 query target sekaligus tetap kalah di 2 query manfaat eksplisit.
+
+**Known/accepted behavior (BUKAN bug):** 2 dari 8 query uji — *"keuntungan join academy ini apa"* dan *"mengapa academy ini bagus"* — menghasilkan **skor seri persis** antara varian baru dan varian manfaat lama (~50/50 lewat `random.choice` tie-break di `select_best_variant()`, sama seperti mekanisme variant-tie yang sudah ada untuk `about_academy`/`registration_requirements`/`homepage_info`/`schedule_info`). Ini terjadi karena kedua query mengandung frasa literal "academy ini" yang JUGA ada di varian manfaat lama #3 — dan tidak bisa dihindari tanpa mengubah varian lama (di luar scope, sesuai instruksi awal "tambah, jangan ganti"). Diterima sebagai trade-off yang wajar karena makna kedua query itu sendiri ambigu (menyebut "academy ini" secara eksplisit, bukan cuma "manfaat" murni).
+
+**Verifikasi:**
+- 8 query (4 target kelebihan/keunggulan/dibanding/kenapa-pilih, 2 manfaat eksplisit, 2 ambigu) dites 20x panggilan langsung dari file (bukan simulasi) — 4 target 20/20 varian baru, 2 manfaat eksplisit 0/20 varian baru (tetap varian lama), 2 ambigu campur (11/20 dan 9/20) sesuai ekspektasi tie.
+- Regression suite 94 query, diisolasi before/after (kondisi MySQL+Laravel aktif): 92 sama/2 berubah, set query yang berubah identik dengan sebelum Bug A (2 anomali pre-existing yang sama, `usia berapa saja model yang terdaftar` & `ada model romaja gak`) — 0 regresi tak terduga.
+- Commit: `0a0e9ee`.
+
 ---
 
 ## 4. Regression Suite
