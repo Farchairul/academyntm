@@ -654,7 +654,7 @@ Ditempel via `@_reject_if_out_of_domain` ke 13 fungsi di atas; lambda `contact_a
 - Temuan 4 (`admin`/`kontak`/`kapan` dkk): dikonfirmasi tetap resolve lewat `EXACT_QA` (dibangun dari `KNOWLEDGE_QUERY_ALIASES`), mekanisme yang berjalan JAUH sebelum semua checker yang di-decorate — tidak mungkin bentrok secara arsitektur, dikonfirmasi juga lewat cek langsung 10 kata tetap ada di `EXACT_QA`.
 - Commit: `23634ac`.
 
-**Backlog:** Tahap B (domain-relevance floor, whitelist tambahan) menyusul terpisah.
+**Tahap B (domain-relevance floor):** dieksplorasi, terbukti TIDAK LAYAK, DITUTUP tanpa implementasi — lihat bagian tersendiri di bawah.
 
 ### Gap "aja"/"saja" + normalize_informal() + ask-back kategori model (sesi ini)
 
@@ -672,6 +672,38 @@ Muncul dari verifikasi Bug C Tahap A: "ada model apa aja" ternyata `False` di `i
 - Bagian 1 (logika hari, 6 kasus) + Bug A (kelebihan academy, 8 query) — tidak ada regresi.
 - Regression suite 94 query, diisolasi before/after (MySQL+Laravel aktif): 92 sama/2 berubah, set identik dengan sebelum fix (2 anomali pre-existing yang sama) — **0 regresi tak terduga**, meski perubahan ini menyentuh titik paling awal pipeline (berpotensi menyentuh SEMUA query).
 - Ask-back: "ada model apa aja"/"ada model apa saja" → konsisten dapat ask-back; "model remaja apa aja"/"ada model anak-anak apa saja" → tetap dump sesuai kategori, tidak ikut ke-ask-back.
+
+### Tahap B — domain-relevance floor: DIEKSPLORASI, TERBUKTI TIDAK LAYAK, DITUTUP (sesi ini, TANPA implementasi kode)
+
+**PENTING dibaca sebelum ada yang mencoba pendekatan serupa lagi di masa depan** — ini murni riset/desain, tidak ada kode yang ditulis atau diubah untuk bagian ini.
+
+**Rencana awal** (dari audit gabungan Bagian 2): pakai `_score_field()` + `score_query_similarity()` yang SUDAH ADA di `knowledge_retriever.py` (biasanya dipakai untuk ranking variant jawaban) untuk menghitung "skor kemiripan domain" sebuah query terhadap SELURUH `knowledge_fields` + `keywords` di `academy_enhanged.json` sekaligus, lalu tolak query dengan skor di bawah threshold tertentu — sebagai lapis TAMBAHAN sebelum blacklist `OUT_OF_DOMAIN_KEYWORDS`, mengurangi ketergantungan pada daftar kata manual yang "gampang ketinggalan" (audit awal, Bagian 2).
+
+**Uji empiris (bukan cuma teori)** — dihitung `domain_score` (skor terbaik gabungan `_score_field` lintas semua `knowledge_fields` + `score_query_similarity` lintas semua `keywords` bag) untuk:
+- **94 query regression suite** (representasi query legitimate) → skor **MIN = 0.2576** ("status model Nikita Wilmer Chung Steyz")
+- **18 query OOD** (dari kategori Temuan 3 + pola matematika) → skor **MAX = 0.7929** ("1+1 berapa")
+
+**Hasil: TERBALIK, bukan sekadar "tidak ada celah aman".** Skor OOD tertinggi (0.79) jauh MELEBIHI skor legitimate terendah (0.26). Contoh konkret paling mencolok:
+
+| Query OOD | domain_score | Kenapa tinggi |
+|---|---|---|
+| "1+1 berapa" | 0.7929 | Kata "berapa" muncul di HAMPIR SEMUA keyword bag domain (harga, jadwal, jumlah model, dll) |
+| "cara jadi guru" | 0.7759 | Struktur "cara jadi X" secara leksikal sangat mirip "cara jadi model" (keyword `become_model_info`), terlepas dari X-nya apa |
+| "cara jadi pilot" | 0.7629 | Sama — pola "cara jadi X" |
+| "cara jadi suster"/"polisi"/"dokter" | 0.7509 | Sama |
+| "cara jadi tentara" | 0.7398 | Sama |
+
+Sementara query legitimate yang skornya rendah (0.26-0.28) adalah query soal `model_status`/`model_list`/`sensitive_intent`/`technical_support` — intent-intent ini **tidak punya `knowledge_fields` sama sekali** di `academy_enhanced.json`, jadi skornya cuma mengandalkan kemiripan kata umum yang lemah.
+
+**Root cause kegagalan pendekatan ini**: `_score_field()`/`score_query_similarity()` (RapidFuzz token overlap + fuzzy ratio) adalah pengukur **kemiripan leksikal/struktural**, BUKAN pemahaman makna. Pola kalimat "cara jadi X" akan SELALU mirip secara struktural dengan "cara jadi model" berapa pun nilai X-nya (pilot/dokter/guru/dst) — ini PERSIS akar masalah yang sama yang membuat NB confidence tidak reliabel untuk deteksi OOD (`"siapa menteri indonesia"` → `homepage_info` confidence 0.97, ditemukan di Temuan 3) — cuma sekarang terbukti mekanisme scoring yang tadinya diharapkan jadi PENGGANTI/PELENGKAP blacklist justru punya kelemahan struktural yang SAMA, bahkan lebih ekstrem untuk pola "cara jadi X" (yang notabene salah satu pola OOD paling umum & paling berbahaya di seluruh audit sesi ini).
+
+**Sudah dicoba beberapa variasi sebelum menyimpulkan gagal** (bukan cuma 1 percobaan): skor field-only (gagal, banyak intent legitimate tidak punya `knowledge_fields`), kombinasi AND field+keyword (gagal, sebab yang sama), tidak ditemukan kombinasi/threshold manapun yang aman.
+
+**KEPUTUSAN (disetujui user): Tahap B DIBATALKAN, tidak diimplementasikan.**
+- Pendekatan yang DIPERTAHANKAN sebagai satu-satunya lapis OOD detection: **Bug C Tahap A** (blacklist `OUT_OF_DOMAIN_KEYWORDS` + decorator `_reject_if_out_of_domain` di 13 titik + 1 lambda).
+- Topik OOD baru ke depannya ditangani **REAKTIF**: begitu ada laporan/temuan topik baru yang lolos, diinvestigasi lalu ditambahkan ke `OUT_OF_DOMAIN_KEYWORDS` — pola yang SUDAH TERBUKTI jalan sepanjang Temuan 3 dan Bug C Tahap A.
+- **JANGAN coba pendekatan "domain-relevance floor via lexical/fuzzy scoring" lagi di masa depan** tanpa scoring SEMANTIK (embedding, bukan token/fuzzy overlap) — investasi jauh lebih besar (dependency baru, kemungkinan butuh model embedding), di luar scope proyek skripsi ini kecuali ada kebutuhan yang benar-benar mendesak.
+- Efek samping ke ask-back kategori model (Fix 2 di atas) TIDAK relevan lagi karena Tahap B tidak jadi diimplementasikan — tapi utk referensi: seandainya diimplementasikan, domain-floor akan ditaruh di posisi `is_out_of_domain_query` sekarang (SETELAH Layer 4 Dynamic Query), jadi "ada model apa aja" tidak akan pernah sampai ke situ (sudah keburu ditangkap `is_model_list_query()` + ask-back duluan).
 
 ---
 
