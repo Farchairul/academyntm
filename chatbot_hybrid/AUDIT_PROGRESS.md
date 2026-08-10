@@ -577,6 +577,39 @@ OSError: [WinError 10106] The requested service provider could not be loaded or 
 
 ---
 
+## Bagian 14 (sesi ini) — AUDIT GABUNGAN (3 area) + Bagian 1: fix salah-rute query "hari kelas"
+
+Audit murni (tanpa eksekusi) dilakukan lebih dulu untuk 3 area: (1) logika hari kelas, (2) fallback out-of-domain (Bug A/Bug C + rancangan whitelist), (3) kekayaan training data. Ketiganya di-approve terpisah oleh user; **Bagian 1 dieksekusi sesi ini**, Bug A/Bug C/whitelist/BUG-8 masih menyusul di sesi berikutnya (lihat Backlog §5).
+
+### Root cause "ada kelas hari rabu?" → salah jawab lokasi (dua lapis + 1 lapis tambahan yang baru ketahuan)
+
+1. **`is_schedule_query()`** (`app.py`) hanya cek literal `"jadwal", "hari apa", "jam berapa", ...` — tidak menangkap pola `"hari <nama hari spesifik>"` (rabu/senin/dst).
+2. **NB tidak pernah bisa output `schedule_info`** — `INTENT_MAP` di `data_preparation.py` melebur `schedule_info` → `location_info` (arsitektur 27 intent → 10 kelas NB), jadi `dataset_prepared.csv` nol baris `schedule_info`; semua frasa bentuk "kelas hari X" justru trained sebagai `location_info`.
+3. **Fitur day-comparison SUDAH ADA** di `apply_reasoning()` (`nlu_engine.py`, entity extractor `ENTITY_PATTERNS["hari"]` + reasoning match/mismatch) — tapi hanya dipanggil untuk `intent in ("registration_info","program_info","schedule_info")`, sedangkan intent yang keluar dari NB untuk kasus ini adalah `location_info` (tidak termasuk whitelist), jadi reasoning yang sudah jadi ini tidak pernah kepanggil.
+4. **Ditemukan lewat testing tambahan**: `REFINEMENT_RULES` (`nlu_engine.py`) punya rule bernama `"general_to_schedule_info"` tapi `"to_intent"`-nya salah ketik jadi `"location_info"` — pola bug identik di lokasi berbeda, kemungkinan sumber kontaminasi yang sama.
+
+### Fix (commit `bd4113f`)
+
+- `refine_intent()`: boost intent → `schedule_info` kalau entitas `"hari"` (nama hari, dari regex existing) terdeteksi **DAN** kalimat juga menyebut kata jadwal/kelas (`SCHEDULE_CONTEXT_KEYWORDS`) — sengaja disyaratkan dua-duanya supaya kalimat seperti "kalau saya daftar hari senin bisa?" (hari cuma info sampingan, maksud asli registrasi) tidak ikut kebajak.
+- `apply_reasoning()`: guard yang sama ditambahkan SEBELUM override teks jawaban (bug tambahan yang ditemukan saat verifikasi — sebelumnya fungsi ini override teks berdasarkan ADA-TIDAKNYA entitas hari saja, tanpa cek relevansi, jadi kalimat seperti "saya lahir hari senin, boleh daftar ga?" ikut dijawab dengan info jadwal kelas yang tidak nyambung).
+- `SCHEDULE_CONTEXT_KEYWORDS = ("kelas","jadwal","les","latihan")` + helper `_has_schedule_context()` dipakai BERSAMA oleh kedua fungsi di atas (supaya tidak drift), dengan pencocokan **word-boundary** (regex `\bkata\b`), BUKAN substring — percobaan awal pakai substring `in` ternyata salah tangkap "latihan" di dalam "pelatihan" dan "les" di dalam "selesai" (kata umum di konteks registrasi/program).
+- `REFINEMENT_RULES["general_to_schedule_info"]["to_intent"]`: `"location_info"` → `"schedule_info"` (fix typo, item #4 di atas).
+
+### Known limitation yang SENGAJA TIDAK diperbaiki (dicatat, bukan bug tersembunyi)
+
+Kalimat yang genuinely mengandung kata "kelas" tapi maksudnya BUKAN tanya jadwal (mis. *"kemarin hari sabtu saya udah ikut kelas catwalk, tapi kok materinya beda dari yang dijelasin di sini"* — komplain materi, bukan tanya jadwal) tetap ikut memicu jawaban day-comparison ("jadwal Anda di hari Sabtu cocok!") karena kata "kelas" memang ada secara harfiah. Ini keterbatasan heuristik kata kunci yang melekat, butuh disambiguasi intent lebih dalam untuk diperbaiki — di luar scope perbaikan ini, risiko dinilai rendah-frekuensi.
+
+### Verifikasi
+
+- **13 kalimat teraudit** (7 kalimat Bagian A: registration/program/schedule context edge cases + 6 kalimat Tahap 1 awal: rabu/senin/hari-apa-aja/rabu-ga/sabtu/daftar-hari-senin) — semua lolos sesuai ekspektasi setelah kedua temuan diperbaiki.
+- **10 kalimat tambahan**: 6 untuk Temuan #1 (2 kalimat × 3 kategori `from_intents` rule yang diperbaiki) + 4 untuk Temuan #2 (PROG3 + varian "pelatihan"/"selesai") — semua benar.
+- **Regression suite 94 query**, diisolasi before/after via `git stash` di 4 titik berbeda (setelah boost rule awal, setelah fix Temuan #1+#2, dan sekali lagi dalam kondisi MySQL+Laravel MATI vs HIDUP):
+  - Kondisi DB mati: 85 berubah / 9 sama — **set query yang berubah IDENTIK persis** antara kode sebelum & sesudah tiap perubahan (dibuktikan lewat `diff` daftar query, bukan cuma hitungan) → seluruhnya murni `database_realtime` gagal konek (MySQL/Laravel memang mati saat itu), 0 terkait hari/jadwal.
+  - Kondisi DB hidup (MySQL `xampp/mysql_start.bat` + `php artisan serve` dinyalakan khusus untuk verifikasi ini): **92 sama / 2 berubah** — 2 sisanya (`"usia berapa saja model yang terdaftar"` dan `"ada model romaja gak"`) dikonfirmasi PRE-EXISTING lewat isolasi before/after yang sama (identik dengan/tanpa fix Bagian 1), tidak terkait perubahan ini.
+- **0 regresi tak terduga** ke 94-query suite dari seluruh rangkaian fix Bagian 1.
+
+---
+
 ## 4. Regression Suite
 
 **File:** `chatbot_hybrid/regression_suite.py` (pertama kali commit `f9d5235`, mode `--ignore-wrapper` ditambahkan di `c44ef74`, mode `--tolerate-variant-tie` + `compare_tolerant_variants()` ditambahkan di `56563c1`).
