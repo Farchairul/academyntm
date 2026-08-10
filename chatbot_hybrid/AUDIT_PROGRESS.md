@@ -625,6 +625,37 @@ Kata "academy ini", "keunggulan", dan "pilih" sengaja ditulis literal (bukan dis
 - Regression suite 94 query, diisolasi before/after (kondisi MySQL+Laravel aktif): 92 sama/2 berubah, set query yang berubah identik dengan sebelum Bug A (2 anomali pre-existing yang sama, `usia berapa saja model yang terdaftar` & `ada model romaja gak`) — 0 regresi tak terduga.
 - Commit: `0a0e9ee`.
 
+### Bug C Tahap A (sesi ini) — guard terpusat out-of-domain untuk SEMUA checker `is_*_query()` yang rentan
+
+Kelanjutan dari root cause Bug C ("cara daftar jadi pilot" match `is_registration_steps_query()` duluan lewat substring "cara daftar", sebelum Layer 4c out-of-domain detector sempat jalan) — audit diperluas ke SEMUA fungsi `is_*_query()` di `app.py` untuk cek pola short-circuit yang sama.
+
+**Audit (sebelum eksekusi apa pun):** dari ~27 fungsi `is_*_query()`, yang benar-benar rentan adalah yang dipanggil DI ALUR UTAMA sebelum Layer 4c (baris ~3530) — 13 fungsi: `is_registration_steps_query`, `is_registration_requirements_query`, `is_schedule_query`, `is_location_query`, `is_program_query`, `is_benefit_query`, `is_photo_upload_query`, `is_technical_support_query`, `is_sensitive_query`, `is_become_model_query`, `is_model_count_query`, `is_model_list_query`, `is_model_recommendation_query`, plus 1 lambda inline (checker `contact_admin` di `topic_handlers`). Dikonfirmasi empiris satu-satu (bukan cuma baca kode) — semua match untuk kalimat pola "frasa akademi generik + profesi/topik OOD" (mis. "syarat jadi pilot apa aja", "jadwal tes masuk jadi pilot", "apa keuntungan jadi pilot").
+
+**Temuan tak terduga saat audit**: `is_technical_support_query()` awalnya dinilai AMAN dari baca kode (kelihatannya butuh 2 sinyal independen: `strong_signals` AND `TECHNICAL_SUPPORT_KEYWORDS`) — setelah DITES, ternyata `strong_signals` adalah SUBSET dari `TECHNICAL_SUPPORT_KEYWORDS`, jadi satu kata bare seperti "otp"/"login" saja sudah cukup memicu keduanya sekaligus. Bukti kenapa verifikasi empiris tidak boleh diganti dengan pembacaan kode saja.
+
+**10 fungsi lain** (`is_greeting_query`, `is_about_academy_query`, `is_homepage_info_query`, `is_academy_definition_query`, `is_academy_field_query`, `is_academy_founded_query`, `is_academy_purpose_query`, `is_about_query`, `is_contact_admin_query`, `is_owner_query`) dikonfirmasi **AMAN** — hanya dipanggil di blok "Secondary safety net" (baris ~3641+) yang baru jalan SETELAH Layer 4c sudah dapat kesempatan `return` duluan; tidak disentuh. `is_bare_model_name_query` juga aman (DB-driven, cocok hanya nama model live, bukan kata generik).
+
+**Fix — decorator terpusat, bukan tambal manual per fungsi:**
+```python
+def _reject_if_out_of_domain(checker_fn):
+    def wrapped(q, *args, **kwargs):
+        if is_out_of_domain_query(q):
+            return False
+        return checker_fn(q, *args, **kwargs)
+    return wrapped
+```
+Ditempel via `@_reject_if_out_of_domain` ke 13 fungsi di atas; lambda `contact_admin` di-wrap manual (`not is_out_of_domain_query(q) and ...`). **Sengaja TIDAK memindahkan pengecekan OOD ke paling depan pipeline** — `is_out_of_domain_query()` adalah blacklist substring polos tanpa syarat posisi, dan beberapa katanya cukup generik (`ketua`, `direktur`, `guru`) sehingga kalau diberi hak veto mutlak di paling depan (sebelum SEMUA detector spesifik dicoba), berisiko salah-tolak query akademi asli yang kebetulan pakai kata itu. Pendekatan guard-per-checker mempertahankan urutan prioritas lama (detector spesifik tetap dicoba duluan) tapi otomatis kalah kalau query JUGA mengandung kata OOD.
+
+**Verifikasi:**
+- 11 kalimat bug nyata (dari 13 fungsi, minus 2 kasus homograf `model`) — semua sekarang `return False`, tidak lagi menang duluan.
+- 3 fungsi `model_count`/`model_list`/`model_recommendation`: kasus homograf OOD ("ada berapa model pesawat yang dipakai pilot") sekarang `False`; 8 query SAH ("rekomendasi model untuk pemula", "model remaja", "berapa model aktif", dll) tetap `True` — tidak ada regresi. Satu False-positive ditemukan ("ada model apa aja") tapi dikonfirmasi PRE-EXISTING lewat isolasi `git stash` (sudah `False` sebelum fix ini juga, gap kata "aja" vs "saja" di keyword list — di luar scope Bug C, dicatat sebagai temuan terpisah).
+- Regression suite 94 query, diisolasi before/after (MySQL+Laravel aktif): 92 sama/2 berubah, set identik dengan sebelum fix (2 anomali pre-existing yang sama) — 0 regresi tak terduga.
+- 18 query OOD (rekonstruksi representatif dari 13 kategori kata Temuan 3 + pola matematika + 2 kasus terdokumentasi tidak tertutup): 16/18 tetap tertolak benar via `is_out_of_domain_query`, 2 sisanya (`"berapa jumlah planet di tata surya?"`, `"apa ibukota jepang?"`) tetap sama seperti sebelumnya (bukan regresi baru). Bonus: `"syarat jadi tentara apa aja"` yang SEBELUM fix ini akan salah kena `is_registration_requirements_query`, sekarang benar lolos ke OOD detector.
+- Temuan 4 (`admin`/`kontak`/`kapan` dkk): dikonfirmasi tetap resolve lewat `EXACT_QA` (dibangun dari `KNOWLEDGE_QUERY_ALIASES`), mekanisme yang berjalan JAUH sebelum semua checker yang di-decorate — tidak mungkin bentrok secara arsitektur, dikonfirmasi juga lewat cek langsung 10 kata tetap ada di `EXACT_QA`.
+- Commit: `23634ac`.
+
+**Backlog:** Tahap B (domain-relevance floor, whitelist tambahan) menyusul terpisah.
+
 ---
 
 ## 4. Regression Suite
