@@ -656,6 +656,23 @@ Ditempel via `@_reject_if_out_of_domain` ke 13 fungsi di atas; lambda `contact_a
 
 **Backlog:** Tahap B (domain-relevance floor, whitelist tambahan) menyusul terpisah.
 
+### Gap "aja"/"saja" + normalize_informal() + ask-back kategori model (sesi ini)
+
+Muncul dari verifikasi Bug C Tahap A: "ada model apa aja" ternyata `False` di `is_model_list_query` padahal "ada model apa saja" `True`. Audit lebih lanjut menemukan ini BUKAN cuma 1 gap — 12 kemunculan frasa "apa saja" tersebar di 4 lokasi (`is_registration_requirements_query`, knowledge fields `programs_info`, `is_program_query`, `is_model_list_query`), semua hanya menulis bentuk formal "saja" tanpa varian "aja". **Root cause sistemik**: `normalize_text()` di `app.py` cuma lowercase + hapus tanda baca, TIDAK ada normalisasi slang/informal sama sekali — beda dengan `SYNONYM_MAP` di `nlu_engine.py` yang cuma dipakai internal di sana, tidak memengaruhi checker `is_*_query()` di `app.py`.
+
+**Fix 1 — `normalize_informal()`, commit `6282c46`:** kamus kata informal→formal (`aja→saja`, `ga/gak/nggak→tidak`, `gimana/gmn→bagaimana`, `yg→yang`, `sdh/udah→sudah`, `bs→bisa`, `jd→jadi`, `km/kmu→kamu`, dll — diambil selektif dari `SYNONYM_MAP`/`SLANG_MAP` yang sudah ada untuk konsistensi), dipanggil SEKALI di titik masuk pipeline (setelah typo correction, sebelum semua checker `is_*_query()`), bukan ditambal manual per fungsi. **WAJIB word-boundary** (`\bkata\b`) — sempat ketahuan lewat audit bahwa substring polos akan merusak **"remaja"** (mengandung substring "aja") dan **"harga"** (mengandung substring "ga"), dua kata inti domain ini. **"buat"/"bwt" SENGAJA dikecualikan** — ambigu "untuk" vs "membuat", dan `nlu_engine.py` sendiri sudah memetakan `"buat":"untuk"` di `SYNONYM_MAP`-nya tapi itu TIDAK otomatis aman dipakai di sini: dikonfirmasi konkret `is_registration_steps_query("cara buat akun")` akan berhenti match kalau "buat" dipetakan jadi "untuk" (jadi "cara untuk akun"). "utk" tetap masuk karena murni singkatan "untuk" saja (bukan singkatan "buat"). "km"→"kamu" disertakan konsisten dengan precedent `SYNONYM_MAP`, dengan catatan eksplisit di kode: aman untuk domain ini SEKARANG (tidak ada fitur jarak/km), bukan aman selamanya.
+
+**Fix 2 — ask-back kategori, commit `9948b82`:** ditemukan lewat audit bahwa `handle_model_list()` untuk query TANPA filter kategori/kota/status/usia (mis. "ada model apa saja") langsung DUMP hingga 12 dari 22 model — bukan tanya balik seperti dugaan awal. Ditambah cabang baru: kalau `filters` benar-benar kosong, kembalikan pertanyaan kategori dulu. **Opsi TANPA state/sesi** (disetujui eksplisit) — tidak menyentuh `ConversationMemory`/Clarification Engine yang dilindungi; user diarahkan mengetik ulang dengan kata kunci kategori (sudah otomatis ditangani `extract_model_filters()` yang ada). Trade-off yang disadari dan diterima: kalau user balas singkat "remaja" saja (tanpa kata "model"), tidak otomatis tersambung — true multi-turn butuh menyentuh Clarification Engine, di luar scope, perlu izin terpisah kalau nanti diinginkan.
+
+**Verifikasi:**
+- 4 gap "aja" yang teridentifikasi (`model`/`kelas`/`pelatihan`/`syarat` apa aja) — semua benar via simulasi `normalize_text → typo_correction → normalize_informal`.
+- Word-boundary safety: "kategori remaja", "berapa harga pendaftaran", "model remaja", "ada berapa model remaja" — semua TETAP utuh, tidak rusak jadi "remsaja"/"hartidak".
+- 11 kalimat bug OOD (Bug C Tahap A) + 18 query OOD lama — konsisten, 0 hijack baru.
+- Temuan 4 (admin/kontak/instagram/wa/whatsapp/makasih/terimakasih/thanks/thankyou/kapan) — 10/10 tetap resolve via `EXACT_QA`, tidak terganggu.
+- Bagian 1 (logika hari, 6 kasus) + Bug A (kelebihan academy, 8 query) — tidak ada regresi.
+- Regression suite 94 query, diisolasi before/after (MySQL+Laravel aktif): 92 sama/2 berubah, set identik dengan sebelum fix (2 anomali pre-existing yang sama) — **0 regresi tak terduga**, meski perubahan ini menyentuh titik paling awal pipeline (berpotensi menyentuh SEMUA query).
+- Ask-back: "ada model apa aja"/"ada model apa saja" → konsisten dapat ask-back; "model remaja apa aja"/"ada model anak-anak apa saja" → tetap dump sesuai kategori, tidak ikut ke-ask-back.
+
 ---
 
 ## 4. Regression Suite
