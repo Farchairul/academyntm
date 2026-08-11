@@ -734,6 +734,27 @@ Sementara query legitimate yang skornya rendah (0.26-0.28) adalah query soal `mo
 - Regression suite 94 query, diisolasi before/after (MySQL+Laravel aktif): **87 sama / 7 berubah** — 2 di antaranya pre-existing (anomali lama, tidak terkait), **5 terkait BUG-8**: 3 adalah PEMBUKTIAN fix bekerja (`"rekomendasi model untuk tema laut"` dan `"tolong rekomendasikan model hijab"` sekarang dapat teks tema yang benar alih-alih generik; `"cari model untuk produk anak"` dapat teks `catalog_kids` yang lebih spesifik), 2 sisanya (`"saya butuh model remaja"`, `"rekomendasi model remaja"`) wording berubah (dari frasa hardcoded lama ke frasa berbasis `filter_desc`) tapi info & intent & source & daftar model yang ditampilkan tidak berubah — konsekuensi dari menghapus logic hardcoded lama sesuai rencana yang disetujui ("gantikan logic intro hardcoded 4-kondisi"), dilaporkan transparan ke user dan diterima.
 - Commit: `8414162`.
 
+### 6 Temuan dari testing manual (sesi ini)
+
+Audit lanjutan setelah BUG-8, dari testing manual live. 4 dari 6 dieksekusi (Temuan 4 boleh langsung; Temuan 1, 2+3+5, 6 setelah approval per-temuan).
+
+**Temuan 1 — "benefit" (Inggris) salah dapat varian kelebihan, bukan manfaat.** Root cause: kata "benefit" tidak ada literal di varian manfaat manapun, kalah skor lexical ke varian kelebihan (Bug A) yang kebetulan lebih mirip struktur kalimat. Fix: tambah `"(benefit)"` ke 2 varian manfaat. **Ditemukan tambahan saat verifikasi**: 1 dari 2 alias "benefit" yang sudah terdaftar di `KNOWLEDGE_QUERY_ALIASES` ternyata skornya **seri persis** (0.5685=0.5685) antara varian manfaat #3 dan kelebihan — kebetulan menang manfaat saat itu, tapi random di restart berikutnya (`select_best_variant()` pakai `random.choice` saat seri, EXACT_QA dibangun sekali saat modul load lalu di-cache). Ditambah `"(benefit)"` juga ke varian #3 supaya deterministik. Diverifikasi 20x/20x stabil untuk semua kombinasi. Commit: `86d3f75`.
+
+**Temuan 2 & 3 — "semua model"/"keseluruhan model"/"model" sendirian nyasar ke NB clarification generik.** Root cause: `is_model_list_query()` butuh frasa hardcoded spesifik ATAU filter kategori/kota yang bisa diekstrak `extract_model_filters()` — ketiganya tidak memenuhi keduanya, jatuh ke NB (`model_info`, confidence 0.489 < threshold 0.55) → `low_confidence`. Root cause LEBIH DALAM ditemukan di `rank_clarification_candidates()` (`nlu_engine.py`, **Clarification Engine yang dilindungi**): begitu intent didowngrade jadi `"low_confidence"`, tebakan NB asli **dibuang total**, tidak pernah masuk candidate pool — fallback jatuh ke `CLARIFICATION_TOPIC_GROUPS['default']` (`registration_info`/`location_info`/`program_info`), generik untuk SEMUA intent yang di-downgrade, bukan cuma model. **Clarification Engine TIDAK disentuh** — fix dilakukan di `app.py` (Layer 4) sebelum NB sempat dipanggil sama sekali.
+
+**Temuan 5 — bedakan perintah eksplisit "semua/keseluruhan" vs kalimat ambigu.** Keputusan user: `"tampilkan semua model"` dkk → langsung dump; `"tampilkan model"` (tanpa semua/keseluruhan) → tetap ask-back tapi 3 opsi (remaja/anak/keseluruhan). Dibuktikan: contoh Temuan 5 sendiri (`"tampilkan model"`, `"tampilkan semua model"`) JUGA belum match `is_model_list_query()` — jadi Temuan 5 butuh fix Temuan 2/3 lebih dulu, digabung jadi 1 fix.
+
+**Fix gabungan Temuan 2+3+5** (commit `4bdc703`):
+- `is_model_list_query()`: buang kata kerja/filler generik (`tampilkan`/`lihat`/`kasih`/`coba`/`mau`/`bisa`/`tolong`/`minta`/`kirim(kan)`) + `semua`/`keseluruhan`/`daftar`/`dong`/`ya`/`deh`/`nih` dari pesan; kalau tersisa cuma `"model"` → match. Menangkap "model", "semua model", "tampilkan model", "tampilkan semua model", dst sekaligus.
+- `handle_model_list()`: tambah `explicit_all_request` (word-boundary `semua`/`keseluruhan`) — kalau ada, skip ask-back (dibuat sesi sebelumnya), langsung dump. Kalau tidak, ask-back 3 opsi (sebelumnya 2).
+- Diverifikasi: semua kombinasi (ask-back vs dump) sesuai ekspektasi; verifikasi negatif (query berkategori) tidak ikut ke-ask-back.
+
+**Temuan 4 — simbol strip "—" di teks ask-back.** Diganti jadi ":" (lebih natural). Commit: `3324811`.
+
+**Temuan 6 — "apa kabar" jadi fallback dingin, bukan sapaan ramah.** Root cause: "apa kabar" sudah terdaftar di `KNOWLEDGE_QUERY_ALIASES` tapi mapping ke `"out_of_scope_greeting"` (teks statis dingin), bukan `"greeting"`. **Dicek dulu** (syarat approval user) apakah ada alasan desain sengaja: git log app.py cuma 1 commit monolitik awal (tidak ada histori spesifik untuk baris ini); `AUDIT_PROGRESS.md` cuma menyebut "apa kabar" deskriptif sebagai bagian dari 3 alias awal sebelum detector OOD sistematis (Temuan 3) dibangun — TIDAK ada justifikasi desain. Disimpulkan technical debt tahap awal, bukan keputusan sengaja → lanjut fix. Dipindah ke `"greeting"`, otomatis dapat `_build_time_aware_greeting()` yang sudah ada (dinamis, time-aware, bukan teks statis baru). Juga dihapus dari `static_intents["out_of_scope"]["keywords"]` (mekanisme cadangan terpisah, ditemukan saat implementasi) supaya konsisten. Commit: `2c1cd71`.
+
+**Verifikasi gabungan (semua 4 fix yang dieksekusi):** regression suite 94 query, diisolasi before/after (MySQL+Laravel aktif): 87 sama/7 berubah, set identik dengan sebelum keempat fix ini (7 anomali pre-existing dari BUG-8, tidak ada tambahan) — 0 regresi tak terduga.
+
 ---
 
 ## 4. Regression Suite
