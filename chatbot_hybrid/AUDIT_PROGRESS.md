@@ -894,6 +894,48 @@ Rekomendasi #1 di atas ("ganti `random_state`, paling murah") diinvestigasi sesu
 
 **Verifikasi gabungan (Temuan 1+2+3, satu regression run terakhir):** regression suite 94 query, isolated before/after (baseline sebelum Temuan 1): **92 sama/2 berubah** — keduanya rotasi wrapper text benign (intent+source identik di kedua sisi), tidak terkait ketiga fix ini.
 
+### TAHAP 2 (sesi ini) — Perluasan besar `OUT_OF_DOMAIN_KEYWORDS`: 13 → 618, commit `99684c3`
+
+**Latar belakang:** blacklist lama (13 kata, mayoritas profesi) terbukti punya celah nyata (user menemukan "bengkel" lolos, tidak terdaftar) — bersifat reaktif (baru ditambah begitu ada laporan konkret, pola yang sudah didokumentasikan sejak Temuan 3/Bug C Tahap A/Tahap B). User minta perluasan proaktif ~700 kata/frasa, dikerjakan 3 langkah terpisah dengan approval di tiap langkah.
+
+**Prasyarat WAJIB (dikerjakan & diverifikasi TERPISAH sebelum kata baru ditambah):** `is_out_of_domain_query()` sebelumnya pakai substring polos (`k in normalized`) — bug class yang SAMA dengan insiden lama "remaja" mengandung "aja"/"harga" mengandung "ga", cuma belum pernah kena karena listnya pendek. Diganti jadi 1 regex word-boundary gabungan yang di-precompute sekali saat modul load (`_OUT_OF_DOMAIN_PATTERN`, pola sama seperti `_THEME_PHRASE_PRIORITY` BUG-8 dan `SCHEDULE_CONTEXT_KEYWORDS` Bagian 1) — 1 scan per request, bukan loop per-keyword (lebih cepat juga). **Diverifikasi TERISOLASI sebelum kata baru ditambahkan:** 13 kata lama + pola matematika semua tetap terdeteksi benar; regression suite 94 isolated: 93/94 sama, 1 rotasi wrapper benign.
+
+**Langkah 1 — draft kategori:** ~700 kandidat disusun 4 kategori (profesi/pekerjaan, tempat/bisnis/usaha, topik umum di luar academy, kategori lain relevan), direview user di level kategori. 4 pengecualian disetujui:
+1. Profesi entertainment/modeling-adjacent (fotografer, penjahit, desainer, aktor/aktris, sutradara, dll) — terlalu dekat domain academy sendiri.
+2. `"sekolah"` bare — academy sendiri berkonteks "sekolah model"; jenjang spesifik (sd/smp/sma/universitas/kampus/tk/paud/bimbel/tempat les) tetap masuk.
+3. Salon/beauty/gym/kesehatan-diet dll — TIDAK diputuskan di muka, dicek satu-per-satu di Langkah 2.
+4. `"mall"` bare — academy berlokasi di dalam mall (TSM Cibubur), risiko terlalu tinggi.
+
+**Langkah 2 — cek tabrakan (613 kandidat final setelah 4 pengecualian):** setiap kata dicek word-boundary terhadap 4 sumber: (A) kosakata academy legitimate — 3.627 string dari semua `questions`/`answers` `faq.json`, semua nested string `academy_enhanced.json` (`keywords`/`responses`/`retrieval`), semua keyword literal di dalam SETIAP fungsi `is_*_query()`, semua key `EXACT_QA`, 1336 kalimat `dataset_prepared.csv`; (B) 94 query regression suite; (C) 98 keyword + 34 teks respons dari 33 tema BUG-8; (D) 32 string kategori/kota/nama model dari database live (MySQL dicek langsung). **Hasil: 605 lolos / 8 gagal.** 0 tabrakan dengan regression suite maupun database model di seluruh 613 kandidat — 8 kegagalan semuanya dari kosakata academy atau tema BUG-8:
+
+| Kata dibuang | Sumber tabrakan |
+|---|---|
+| `kontrak kerja` | faq.json `pricing_info` ("kontrak kerja sama dengan model") |
+| `gym` | tema `sportwear_premium` ("gym wear") |
+| `bandara` | `academy_enhanced.json` location_info ("dari bandara jauh ga ke lokasi academy") |
+| `renang` | tema `swimwear` ("baju renang") |
+| `laptop` | `academy_enhanced.json` technical_support ("hp dan laptop tapi tidak bisa login") |
+| `pantai` | tema `sea_beach` |
+| `wisuda` | tema `graduation` |
+| `atletik` | tema `sporty` |
+
+Item ⚠️ yang sempat diragukan di Langkah 1 (salon, salon kecantikan, barbershop, spa, klinik kecantikan, tempat pijat, tempat refleksi, diet sehat, mental health, toko baju, toko sepatu, desain interior, studio musik, studio rekaman, instruktur mengemudi, percetakan, toko fotokopi) — **SEMUA LOLOS** kecuali `gym` (sudah masuk tabel di atas).
+
+**Langkah 3 — implementasi:** 605 kata ditambahkan ke `OUT_OF_DOMAIN_KEYWORDS` (13 lama + 605 baru = **618 total**), dikelompokkan 4 kategori dengan komentar penjelas di kode.
+
+**Verifikasi lengkap setelah 618 kata live:**
+- **30 sampel acak** (8+8+8+6 dari 4 kategori), diuji dalam kalimat OOD wajar ("berapa biaya X"/"dimana lokasi X") lewat pipeline `/chat` penuh: **30/30 tertolak benar** via `out_of_domain_detector`.
+- Regression suite 94 (isolated before/after, state 618-kata penuh): **92 sama/2 berubah**, keduanya rotasi wrapper benign, 0 regresi.
+- Temuan 4 (kontak/kapan) tetap benar; 2 kasus historis yang memang belum tertutup ("berapa jumlah planet di tata surya?", "apa ibukota jepang?") status TIDAK berubah (bukan regresi baru, memang belum pernah tertutup sejak Bug C Tahap A).
+- **Semua 33 tema BUG-8 diuji end-to-end** (1 query per tema): 33/33 tetap dapat `model_recommendation`/`database_realtime`, 0 salah tertolak — pengecekan statis Langkah 2 terbukti valid saat live.
+- **Kalimat campuran** (kata OOD + konteks academy/modeling eksplisit dalam kalimat sama) diuji 7 kasus, dilaporkan apa adanya:
+  - 5/7 perilaku blacklist wajar (salon, toko baju, mental health, studio musik → tertolak benar; "gym" tidak lagi trigger apa pun karena sudah dibuang di Langkah 2, jadi pertanyaan fasilitas gym tetap terjawab normal).
+  - 1/7 **bug pre-existing TIDAK TERKAIT Tahap 2**: `"apakah model di sini perlu diet sehat"` dibajak layer pencarian-nama-model SEBELUM sempat sampai ke OOD check — dikonfirmasi lewat tes kontrol tanpa kata baru sama sekali (`"model di sini"` selalu kena pola ini, independen dari kata OOD apa pun) — dicatat, tidak diperbaiki (di luar scope).
+  - 1/7 **edge case false-positive genuine, ditemukan & dilaporkan (BUKAN diam-diam diterima)**: `"apakah pelatihnya lulusan universitas modeling"` tertolak OOD — `"universitas"` (dipertahankan sesuai keputusan jenjang pendidikan) salah tangkap pertanyaan legitimate soal kualifikasi pelatih academy. TIDAK diperbaiki sesi ini — trade-off yang melekat pada pendekatan blacklist (bukan pemahaman semantik), dicatat sebagai backlog untuk keputusan lanjutan.
+  - **Temuan tambahan (pre-existing, dikonfirmasi via tes kontrol terpisah, TIDAK terkait Tahap 2):** pola `"cara daftar jadi X"` dibajak `rapidfuzz_matching` SEBELUM sempat sampai `is_out_of_domain_query()`, untuk X apa pun termasuk kata OOD yang SUDAH lama ada (`dokter`, `guru`, `pilot`) — bukan sesuatu yang baru muncul dari 605 kata Tahap 2.
+
+**Known limitation (sama seperti pola Bug C Tahap A/Tahap B — dicatat eksplisit, bukan kegagalan baru):** `OUT_OF_DOMAIN_KEYWORDS` TETAP blacklist murni, BUKAN pemahaman semantik. 618 kata mencakup jauh lebih luas dari 13 kata lama, tapi kata/topik di LUAR daftar ini masih berpotensi lolos sampai ada laporan/temuan konkret — pola yang sama persis dengan filosofi "reaktif, bukan exhaustive" yang sudah ditetapkan sejak Temuan 3.
+
 ---
 
 ## 4. Regression Suite
@@ -991,6 +1033,11 @@ Kalau suatu saat jumlah "BERUBAH" terhadap baseline TERBARU **lebih dari 0**, at
 34. ~~Train/inference mismatch untuk singkatan gratitude~~ — **FIXED, commit `e79a4f7`.** `modules/informal_word_map.py` (baru) jadi satu sumber dipakai training DAN live. `"trims"`/`"mksh"` sekarang benar diklasifikasi gratitude secara live. Lihat subbagian "Fix mekanisme" di atas.
 35. **`become_model_info↔homepage_info` masih tertukar di confusion matrix NB terisolasi (tidak berubah setelah fix mekanisme) — genuine semantic overlap, BUKAN OOV/split issue.** Beberapa contoh (`"keuntungan academy"`, `"kelebihan academy"`) SEKARANG resolve benar end-to-end secara live (lewat layer `academy_knowledge`/`database_realtime` SEBELUM NB), tapi metrik NB-saja tetap menunjukkan confusion — kemungkinan butuh keyword/data tambahan spesifik `become_model_info` KALAU masih genuinely bermasalah end-to-end setelah item #36 ditutup. Sesuai instruksi eksplisit user, TIDAK ditambah data — menunggu keputusan user untuk iterasi kedua.
 36. **`nb_trainer.py` punya split 80/20 internal SENDIRI (terpisah dari fix #33) yang membuat model final tidak pernah belajar dari 20% miliknya — `"wassup"`/`"hoi"`/`"yo"`/`"haaii"` konsisten jatuh ke situ.** **DIINVESTIGASI LEBIH LANJUT (lihat subbagian "Investigasi random_state" di atas): opsi "ganti random_state" TERBUKTI TIDAK VIABLE** — diuji 90 seed berbeda, SEMUA (kecuali `337` yang sudah dipakai) menghasilkan leakage 67-75% terhadap test set `evaluation.py` (vs 10.4% di seed `337`). Root cause: `337` dipakai identik di 3 script yang baca sumber data sama persis urutan sama, menghasilkan keselarasan indeks split yang KEBETULAN meminimalkan overlap — bukan properti yang bisa direplikasi dengan seed lain. **TIDAK diubah** (`random_state=337`/`test_size=0.2` dipertahankan). Satu-satunya jalan yang tersisa: koordinasikan split antar `data_preparation.py`/`nb_trainer.py`/`evaluation.py` secara eksplisit (rework arsitektur, bukan 1 baris) — menunggu keputusan user apakah sepadan dikerjakan, atau status ini diterima sebagai known limitation permanen.
+
+### Backlog dari Tahap 2 (perluasan OUT_OF_DOMAIN_KEYWORDS, sesi ini)
+
+37. **`"universitas"` (kata dipertahankan sesuai keputusan jenjang pendidikan, Langkah 1 #2) salah tolak pertanyaan legitimate soal kualifikasi pelatih academy.** Ditemukan saat verifikasi kalimat campuran: `"apakah pelatihnya lulusan universitas modeling"` tertolak `out_of_domain_detector`, padahal ini pertanyaan yang plausibel soal kredensial staff/pelatih academy sendiri, bukan soal universitas pada umumnya. Trade-off melekat pada pendekatan blacklist (kata "universitas" TETAP diperlukan untuk menolak mayoritas kasus genuinely-di-luar-topik seperti "gimana cara masuk universitas"). Perlu keputusan: terima trade-off ini apa adanya, ATAU cari pola pengecualian spesifik (mis. kombinasi "universitas"+"pelatih"/"coach"/"instruktur" jangan ikut tertolak).
+38. **Pola `"cara daftar jadi X"` dibajak `rapidfuzz_matching` SEBELUM sempat sampai `is_out_of_domain_query()`, untuk X apa pun.** Ditemukan saat verifikasi sampel acak Tahap 2 (`"cara daftar jadi kucing"`), dikonfirmasi PRE-EXISTING dan TIDAK terkait 605 kata baru via tes kontrol — kata OOD yang sudah lama ada (`dokter`, `guru`, `pilot`) menunjukkan pola identik. `rapidfuzz_matching` terlalu longgar mencocokkan struktur "cara daftar jadi [APAPUN]" ke "cara daftar jadi model", memberi jawaban registration_steps yang salah untuk topik apa pun yang disisipkan. Di luar scope Tahap 2 (ini soal urutan/ketatnya layer rapidfuzz, bukan soal daftar kata OOD) — dicatat untuk audit terpisah.
 
 ### Backlog dari Bagian 8 (Admin Panel Laravel, sesi ini)
 
