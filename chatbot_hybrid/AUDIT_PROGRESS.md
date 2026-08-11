@@ -775,6 +775,48 @@ Fix: pola *top-up*, bukan buang-total — kandidat asli dipertahankan sebagai op
 
 **Commit log Tahap 1:** `d5902fb` (training data + retrain), `fbb5c93` (evaluation.py bugfix), `f1f5b96` (clarification engine bugfix).
 
+### Diagnostik + fix akurasi 83.21% (sesi ini) — root cause: `max_features=500` terlalu kecil, BUKAN kurang data
+
+**Diagnostik (murni analisis, sebelum eksekusi apapun):** confusion matrix 10×10 dibangun ulang dari model produksi + `load_original()` (sama persis metodologi `evaluation.py`) untuk investigasi kenapa akurasi 83.21%. Temuan: error TIDAK tersebar merata — terkonsentrasi tajam pada satu pola: `greeting`/`gratitude`/query berbahasa Inggris atau singkatan salah-tembak ke `sensitive_intent` secara spesifik (greeting→sensitive_intent 7x, gratitude→sensitive_intent 6x). Ditelusuri sampai akar: `TfidfVectorizer` produksi di-cap `max_features=500` (`modules/nb_trainer.py:77`, DAN 2 salinan konfigurasi lain — `evaluation.py:311`, `modeling.py:254`), sementara korpus training pasca-Tahap-1 punya 928 kata unik — **46% vocabulary dibuang**, dan yang dibuang cenderung kata langka/informal/asing (bahkan **"makasih" sendiri, kata paling dasar untuk gratitude, tidak masuk 500 kata terpilih**). Dibuktikan mekanismenya: untuk query yang SEMUA katanya di luar 500-kata itu, vektor TF-IDF-nya nol total, `MultinomialNB` jatuh balik ke prior kelas terbesar (`sensitive_intent`, 160 sampel) — simulasi vektor-nol langsung memprediksi `sensitive_intent`, klop persis dengan pola error di confusion matrix.
+
+**Eksperimen kuantifikasi (read-only, 0 file disentuh) sebelum implementasi:** retrain di memori dengan berbagai `max_features` pada data identik — 500→81.3%, 700→82.5%, 928 (tanpa cap)→**85.5%**, di atas 928 plateau (tidak ada gain lagi, membuktikan ini murni masalah pemotongan, bukan "butuh lebih banyak fitur"). Bukti empiris ini yang jadi dasar rekomendasi (b) "perbaiki konfigurasi, bukan tambah data" — disetujui user.
+
+**Koreksi penting sebelum eksekusi:** instruksi awal menyebut `modeling.py:254` sebagai lokasi fix — dicek dulu via grep repo-wide, ternyata `modeling.py` **tidak pernah dipanggil programatik** (cuma direferensikan di 1 baris pesan error, "jalankan modeling.py manual kalau pkl hilang") — bukan jalur training live. Jalur produksi sesungguhnya adalah `modules/nb_trainer.py` (dipanggil `/train/naive-bayes` via Laravel Queue). Ketiga file tetap diperbaiki (`nb_trainer.py` yang kritis, `evaluation.py` sesuai permintaan eksplisit, `modeling.py` untuk konsistensi dokumentasi standalone) — dilaporkan transparan ke user, bukan diam-diam disubstitusi.
+
+**Fix:** `max_features=500` → `1500` di 3 file (`nb_trainer.py:77`, `evaluation.py:311`, `modeling.py:254`+`203` label). Retrain via `ProcessChatbotTraining`.
+
+**Hasil before/after:**
+
+| Metrik | Sebelum (cap 500) | Sesudah (cap 1500) |
+|---|---|---|
+| Accuracy | 83.21% | **85.45%** |
+| Precision | 85.98% | 86.86% |
+| Recall | 82.35% | 84.95% |
+| F1 | 83.26% | **85.51%** |
+| CV 5-fold | 85.87%±4.05% | 88.86%±2.91% |
+| gratitude F1 | 85.0% | **95.45%** |
+| gratitude→sensitive_intent | 6x | 2x |
+| greeting→sensitive_intent | 7x | 5x |
+| become_model_info→homepage_info | 5x | 4x |
+
+**Verifikasi:** regression suite 94 (isolated before/after): **93 sama/1 berubah — perubahan itu sendiri adalah PERBAIKAN** (`"usia berapa saja model yang terdaftar"`, yang tadinya jatuh ke ask-back ambigu karena kepadatan kata "usia" baru, sekarang kembali confident `model_info` langsung, tanpa perlu klarifikasi). Semua fix NB-dependent hari ini (Bagian 1, Bug C Tahap A, Temuan 1/2+3+5/6, BUG-8, 2 kalimat berisiko) diverifikasi ulang — tetap benar.
+
+**Verifikasi khusus 5 contoh OOV yang jadi bukti diagnostik awal (live `/chat` end-to-end, bukan cuma `predict()` mentah):**
+- `"thank you so much"` → **gratitude (BENAR, fixed penuh)**
+- `"mksh"` → **gratitude (BENAR, fixed penuh)**
+- `"wassup"` → `clarification` (BUKAN lagi confidently-salah `sensitive_intent`, tapi juga belum confidently-benar `greeting` — improvement nyata di UX meski belum 100% resolved)
+- `"haaii"` → `clarification` (pola sama seperti wassup)
+- `"trims"` → `clarification` (pola sama seperti wassup)
+
+**2 akar masalah TAMBAHAN ditemukan saat verifikasi 3 kata yang belum fully-resolved (DILAPORKAN, TIDAK diperbaiki — di luar scope yang disetujui user untuk sesi ini):**
+
+1. **`data_preparation.py` punya split 80/20 internal yang HASIL 20%-nya dibuang, tidak pernah dipakai/disimpan di mana pun.** `dataset_prepared.csv` dibangun dari `X_train_text` (80% dari raw corpus, HASIL `train_test_split(..., random_state=337, stratify=y)` di `data_preparation.py` sendiri) — 20% sisanya cuma dipakai untuk print demo lalu dibuang. Dibuktikan: `"wassup"`, `"hoi"`, `"yo"`, `"haaii"` ADA di `faq.json` (bagian greeting original, bukan tambahan Tahap 1) tapi **TIDAK ADA SAMA SEKALI** di `dataset_prepared.csv` — kebetulan jatuh ke potongan 20% yang dibuang tadi. Ini artinya `max_features` berapa pun tidak akan pernah menolong kata-kata ini, karena mereka tidak pernah sampai ke tahap vectorizer sama sekali.
+2. **Train/inference mismatch untuk singkatan gratitude.** `SLANG_MAP` di `data_preparation.py` (baris 51-53) menyatukan `"thx"/"thanks"/"trims"/"tq"/"mksh"/"nuhun"/"suwun"` semua jadi SATU token kanonis `"terima kasih"` SEBELUM training — jadi model tidak pernah belajar token "trims"/"tq"/"mksh" sebagai token tersendiri, hanya "terima kasih". Tapi `app.py`'s `normalize_informal()` (live, dipanggil sebelum NB) pakai `INFORMAL_WORD_MAP` yang BERBEDA dan TIDAK memuat kata-kata gratitude slang ini sama sekali — jadi saat user live mengetik "trims", kata itu dikirim APA ADANYA ke vectorizer yang tidak pernah melihat token itu.
+
+**Catatan `become_model_info↔homepage_info` (5x→4x, TIDAK diminta perbaiki sesi ini):** contoh error (`"keuntungan academy"`, `"kelebihan academy"`, `"why choose academy"`) menunjukkan pola genuine semantic overlap (bukan OOV — kata-kata ini SEKARANG masuk vocab, tapi tetap salah) — sesuai dugaan awal sebelum fix, ini kemungkinan butuh penambahan keyword/data spesifik `become_model_info` di iterasi kedua, bukan masalah vocabulary cap. **Menunggu keputusan user untuk iterasi kedua**, TIDAK ditindaklanjuti sesi ini.
+
+**Commit:** `b5d7389`.
+
 ---
 
 ## 4. Regression Suite
@@ -865,6 +907,12 @@ Kalau suatu saat jumlah "BERUBAH" terhadap baseline TERBARU **lebih dari 0**, at
 ### Backlog dari Tahap 1 (sesi ini)
 
 32. **`schedule_info` tidak pernah masuk kandidat ranking `rank_clarification_candidates()` untuk pola "besok ada kelas ga"/sejenisnya.** Fix bug #2 Tahap 1 (`f1f5b96`) memastikan kandidat yang SUDAH ditemukan ranking tidak dibuang — tapi tidak mengubah kandidat apa yang ditemukan ranking itu sendiri. Untuk query bertema waktu/jadwal ("besok", "kapan ada kelas") yang juga mengandung kata "kelas", `refine_intent()`/NB sekarang mengarah ke `program_info` (akibat kepadatan kata "kelas" di 80 kalimat baru Tahap 1), bukan `schedule_info`, meski secara semantik "besok" adalah sinyal waktu. Perlu keputusan/audit tersendiri: kurangi kepadatan kata "kelas" di kalimat baru `program_info`, atau perbaiki `refine_intent`/scoring supaya `schedule_info` ikut dipertimbangkan untuk pola "besok"/"kapan"+"kelas".
+
+### Backlog dari diagnostik max_features (sesi ini)
+
+33. **`data_preparation.py` membuang ~20% kalimat mentah lewat split internal yang hasilnya tidak pernah disimpan/dipakai lagi.** `dataset_prepared.csv` dibangun dari `X_train_text` (80% hasil `train_test_split(random_state=337, stratify=y)` di dalam `data_preparation.py` sendiri) — 20% sisanya cuma untuk print demo, lalu dibuang permanen, tidak pernah masuk training ATAU evaluasi manapun. Dibuktikan: `"wassup"`/`"hoi"`/`"yo"`/`"haaii"` ada di `faq.json` (greeting original) tapi 100% absen dari `dataset_prepared.csv`. Independen dari `max_features` — kata-kata ini tidak akan pernah sampai ke vectorizer berapa pun kapasitasnya. Perlu keputusan: apakah 20% yang dibuang ini harus digabung kembali (mis. simpan seluruh 100% ke `dataset_prepared.csv`, biarkan `nb_trainer.py`/`evaluation.py` yang melakukan split evaluasi terpisah) supaya tidak ada kalimat yang hilang permanen tanpa sengaja.
+34. **Train/inference mismatch untuk singkatan gratitude** (`"trims"`/`"tq"`/`"mksh"`/`"thanks"`/`"nuhun"`/`"suwun"`). `data_preparation.py`'s `SLANG_MAP` menyatukan semua kata ini jadi 1 token kanonis `"terima kasih"` SEBELUM training (model tidak pernah belajar token aslinya) — tapi `app.py`'s `normalize_informal()`/`INFORMAL_WORD_MAP` (live, dipanggil sebelum NB) TIDAK memuat mapping yang sama untuk kata-kata gratitude ini, jadi saat user live mengetik "trims", token itu terkirim apa adanya ke vectorizer yang tidak pernah mengenalnya. Perlu keputusan: tambahkan entri gratitude-slang yang relevan ke `INFORMAL_WORD_MAP` (samakan dengan `SLANG_MAP`), ATAU hapus normalisasi itu dari `SLANG_MAP` supaya token asli tetap diajarkan ke model.
+35. **`become_model_info↔homepage_info` masih tertukar (4x, turun dari 5x pra-fix max_features) — genuine semantic overlap, BUKAN OOV.** Contoh (`"keuntungan academy"`, `"kelebihan academy"`, `"why choose academy"`) sekarang masuk vocabulary tapi tetap salah — kemungkinan butuh keyword/data tambahan spesifik `become_model_info` (bukan masalah `max_features`). Sesuai instruksi eksplisit user, TIDAK ditambah data sesi ini — menunggu keputusan user untuk iterasi kedua.
 
 ### Backlog dari Bagian 8 (Admin Panel Laravel, sesi ini)
 
